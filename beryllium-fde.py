@@ -1975,8 +1975,10 @@ def do_encrypt(ctx) -> None:
     # ran): re-verify the target is still completely offline at the start
     # of the stage that rewrites the partition.
     require_target_offline(ctx)
-    print(f"\nEncrypting {ctx['p2']} in place (LUKS2, pbkdf2 keyslot for GRUB).")
-    print("This moves every byte of the partition and takes a while.")
+    print(f"\nAbout to encrypt {ctx['p2']} in place (LUKS2, pbkdf2 keyslot for GRUB).")
+    print("This rewrites the partition and takes a while.")
+    if not ask_yes_no("Start encryption?", default=False):
+        die("encryption not started; rerun the live stage when ready.")
     print("Enter the new GRUB passphrase at cryptsetup's prompt.")
     intent = {
         **intent_identity(ctx),
@@ -2007,6 +2009,7 @@ def do_encrypt(ctx) -> None:
         "cryptsetup",
         "reencrypt",
         "--encrypt",
+        "--batch-mode",  # confirmation was obtained before publishing the intent
         "--type",
         "luks2",
         "--pbkdf",
