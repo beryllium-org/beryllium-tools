@@ -957,7 +957,7 @@ def mount_root(ctx, *, readonly: bool = False) -> None:
         if mounts:
             die(f"unexpected mounts below {ROOT_MNT}.")
         os.makedirs(ROOT_MNT, exist_ok=True)
-        opts = "subvol=@,ro,nologreplay" if readonly else "subvol=@"
+        opts = "subvol=@,ro,rescue=nologreplay" if readonly else "subvol=@"
         mount_owned(ctx, ROOT_MNT, source, ("btrfs",), "/@", opts)
     require_owned_mount(ctx, ROOT_MNT)
     for point in mounts:
@@ -1518,7 +1518,13 @@ def find_live_disk(tree: list) -> set[str]:
 
 
 def select_disk(tree: list, live_disks: set[str]) -> dict:
-    disks = [d for d in tree if d.get("type") == "disk" and d["name"] not in live_disks]
+    disks = [
+        d
+        for d in tree
+        if d.get("type") == "disk"
+        and d["name"] not in live_disks
+        and not d["name"].startswith("zram")
+    ]
     if not disks:
         die("no candidate disks found (only the live medium is present?).")
 
