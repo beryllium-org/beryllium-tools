@@ -81,8 +81,10 @@ ST_ENROLL = 6
 ST_CONFIG = 7
 ST_DRACUTCONF = 8
 ST_CHROOT = 9
-ST_PRUNE = 10
-ST_VERIFY = 11
+# Neither of these stages is checkpointed; resume reruns the boot rebuild
+# and verification before it can prune or finalize the ESP.
+ST_VERIFY = 10
+ST_PRUNE = 11
 ST_DONE = 12
 
 REQUIRED_BINS = [
@@ -2735,9 +2737,8 @@ def require_esp_inventory(esp_root: str, keep_rel: str, intent_rel: str | None) 
 
 
 def do_prune(ctx) -> None:
-    # Do not delete alternatives until the retained EFI and its payloads
-    # have passed the same gate used at completion.
-    keep_rel = do_verify(ctx)
+    # Use the boot verification from this run, before removing alternatives.
+    keep_rel = ctx["verified_esp_fallback"]
     esp_root = ensure_esp_mounted(ctx)
     if esp_entry(esp_root, ("EFI", "BOOT", ctx["handoff"]["boot_name"])) != keep_rel:
         die("the verified ESP fallback path changed before prune.")
@@ -3104,7 +3105,9 @@ def do_verify(ctx) -> str:
             env={**os.environ, "LC_ALL": "C", "TMPDIR": WORKDIR},
         )
         if result.returncode != 0:
-            failures.append(f"lsinitrd failed on {name}")
+            detail = result.stderr.strip()
+            failure = f"lsinitrd failed on {name} (exit status {result.returncode})"
+            failures.append(f"{failure}: {detail}" if detail else failure)
             continue
         if not initramfs_has_systemd_crypto(result.stdout, key_member):
             failures.append(
@@ -3571,8 +3574,8 @@ def live(args: argparse.Namespace) -> None:
             (ST_CONFIG, "grub config", do_config),
             (ST_DRACUTCONF, "dracut config", do_dracut_conf),
             (ST_CHROOT, "chroot rebuild", do_chroot),
-            (ST_PRUNE, "ESP prune", do_prune),
             (ST_VERIFY, "verification", do_verify),
+            (ST_PRUNE, "ESP prune", do_prune),
         ]
 
         for number, label, function in stages:
