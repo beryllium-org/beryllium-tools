@@ -11,27 +11,47 @@ beryllium-fde \- full disk encryption for Beryllium OS
 .RI [ mode ]
 .SH DESCRIPTION
 Automates the endorsed Beryllium OS full disk encryption layout: an ESP
-holding only the GRUB EFI binary, with everything else (grub.cfg, kernel,
-initramfs, root btrfs, swap) inside a LUKS2 container. Two keyslots are
-used: slot 0 holds the user passphrase with PBKDF2 so GRUB can unlock it,
-slot 1 holds a 64-byte keyfile (argon2id) that is embedded into the
-encrypted initramfs so the system decrypts itself silently. The only
-passphrase prompt is the one at GRUB.
+holding only the GRUB EFI binary, with grub.cfg, kernel, initramfs,
+root Btrfs and any swapfile on that filesystem inside a LUKS2 container.
+Two keyslots are used: slot 0 holds the user passphrase with PBKDF2 so GRUB can unlock it,
+slot 1 holds a random 64-byte keyfile. New enrollment and re-enrollment
+of slot 1 use PBKDF2; a working legacy slot is preserved without changing
+its key derivation function. The keyfile is embedded
+in the encrypted initramfs so Linux can unlock the volume without a
+second passphrase prompt.
 .PP
-At every prompt, Ctrl+C and Ctrl+D both count as an abort: the tool
-exits without answering the prompt (resumable where progress already
-allows it). Running the tool without an argument prints the help menu.
+At the tool's own prompts, Ctrl+C and Ctrl+D abort without answering.
+Reencryption requires a foreground controlling terminal for cryptsetup's
+prompts. Running the tool without an argument prints the help menu.
 .PP
 The conversion is done in place from a live ISO with
-.B cryptsetup reencrypt \-\-encrypt \-\-pbkdf pbkdf2
-and is resumable: an interrupted run detects the state and continues.
+.BR "cryptsetup reencrypt \-\-encrypt \-\-pbkdf pbkdf2" .
+An interrupted reencryption can resume only when readable LUKS2 metadata
+and the conversion intent on the target ESP identify the same operation.
+The tool does not automatically repair unreadable metadata or resume
+pending legacy conversions without an intent. Keep the disk offline and
+seek recovery after verifying its identity against the backup.
+An intent alongside a plaintext Btrfs signature is not proof that
+reencryption never wrote to the disk. Do not remove it on that basis.
+An existing live workspace or mapper is not adopted or dismantled;
+inspect stale resources offline before retrying.
 A full disk backup is mandatory before running this tool.
+.SH SWAP
+The target disk must not have persistent swap outside the root being
+encrypted. Both phases reject detected swap partitions on that disk,
+even inactive ones, and check configured fstab swap backing storage.
+Swapfiles backed by the validated target Btrfs filesystem are allowed.
+Resolvable swap on other disks is left alone and is not encrypted by
+this tool. Explicit /dev/zramN entries are treated as RAM swap; the tool
+does not audit zram writeback, custom swap units, or other swap setup
+outside fstab. Unresolvable fstab swap backing storage is refused.
 .SH COMMANDS
 .TP
 .B prepare
 Run on the installed (unencrypted) system. Verifies the layout is the
-endorsed one (UEFI, GRUB, plain btrfs root, vfat ESP, shrink headroom,
-required packages), asks for a backup acknowledgement, and writes the
+endorsed one (UEFI, GRUB, plain Btrfs on @ with /boot inside it, vfat ESP,
+UUID-based target fstab entries, shrink headroom, required packages),
+asks for a backup acknowledgement, and writes the
 handoff file
 .IR /var/lib/beryllium-fde/handoff.json .
 Read-only apart from that file.
@@ -51,15 +71,26 @@ update
 .IR /etc/default/grub ,
 check
 .IR /etc/dracut.conf.d/ ,
-regenerate the initramfs and GRUB via chroot, prune the ESP to the single
-EFI binary, and run a verification gate.
+regenerate the initramfs and GRUB via chroot, and verify the EFI binary
+and generated Linux boot entries before pruning ESP alternatives.
+Verification requires systemd crypto activation components in every
+referenced initramfs and verifies its embedded key against slot 1.
+These are artifact checks, not a boot test. The ESP is left with only
+the GRUB EFI binary after final verification.
 .SH FILES
 .TP
 .I /var/lib/beryllium-fde/handoff.json
 Handoff state between phases; also tracks conversion progress.
 .TP
+.I beryllium-fde-conversion.json
+Temporary identity record at the root of the target ESP. It is removed
+after final verification or when the tool can prove its reencryption
+child was never allowed to start. It contains no passphrase or keyfile.
+.TP
 .I /etc/cryptsetup-keys.d/cryptroot.key
-The generated keyfile (0600).
+The generated keyfile (0600). Its root-only provenance attribute ties
+first enrollment to this conversion. An unrecognized key is not enrolled
+automatically; a private key already proven to open slot 1 is preserved.
 .TP
 .I /etc/dracut.conf.d/00-crypto.conf
 Ensures the crypt/btrfs dracut modules and the keyfile are in the

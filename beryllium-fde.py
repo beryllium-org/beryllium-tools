@@ -9,12 +9,18 @@
 #   p1 ESP (vfat) holds ONLY EFI/BOOT/BOOTAA64.EFI (or BOOTX64.EFI)
 #   p2 LUKS2:
 #     slot 0: user passphrase, pbkdf2/sha256
-#     slot 1: 64-byte keyfile, argon2id, for silent initramfs unlock
+#     slot 1: random 64-byte keyfile for silent initramfs unlock; pbkdf2
+#             when enrolled, without converting a working legacy slot
 #   keyfile lives at /etc/cryptsetup-keys.d/cryptroot.key and is embedded
 #   into the (encrypted) initramfs via dracut install_items.
 #   Result: exactly one passphrase prompt, at GRUB.
 
-import argparse, errno, fcntl, getpass, json, os, re, platform, shutil, signal, subprocess, sys, time
+import argparse, fcntl, getpass, json, os, re, platform, shutil, signal, subprocess, sys, time
+import ctypes
+import hashlib
+import stat
+
+from uuid import uuid4
 
 HANDOFF_DIR = "/var/lib/beryllium-fde"
 HANDOFF_FILE = HANDOFF_DIR + "/handoff.json"
@@ -28,7 +34,7 @@ MAPPER_DEV = "/dev/mapper/" + MAPPER_NAME
 PASSFILE = WORKDIR + "/passphrase"
 KEYFILE = WORKDIR + "/cryptroot.key"
 KEYFILE_INSTALLED = "/etc/cryptsetup-keys.d/cryptroot.key"
-TAIL_SHRINK = "64M"
+TAIL_SHRINK_BYTES = 64 * 1024 * 1024
 REDUCE_SIZE = "32M"
 MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 RETRY_DELAY = 2  # seconds between retries of operations that may stall
@@ -39,9 +45,8 @@ ESP_FSTYPES = ("vfat", "fat32")
 # exactly one btrfs root, so any *other* partition with one of these types
 # is an extra data partition and blocks the conversion. Everything not
 # listed here is either a system/non-data role or of unknown type and
-# stays out of the layout decision (see partition_role). Swap is a
-# non-data role: an ordinary swap partition is deliberately ignored and
-# never blocks an otherwise valid disk.
+# stays out of the data-role decision (see partition_role). Swap has its
+# own independent gate, including inactive swap on the selected disk.
 DATA_FSTYPES = frozenset(
     {
         "ext2",
@@ -180,9 +185,171 @@ def run_required(
     return result
 
 
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+def run_reencrypt(
+    cmd: list[str], *, before_start=None, cancel_before_start=None
+) -> int:
+    """Supervise in a separate foreground tty group, without a kill fallback."""
+    with open("/dev/tty", "rb", buffering=0) as tty:
+        fd = tty.fileno()
+        group = os.getpgrp()
+        if os.tcgetpgrp(fd) != group or not os.isatty(0):
+            die("reencryption requires an interactive foreground controlling terminal.")
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS | {signal.SIGTTOU})
+        try:
+            read_fd, write_fd = os.pipe()
+            try:
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(write_fd)
+                        os.setpgid(0, 0)
+                        if os.read(read_fd, 1) != b"+":
+                            os._exit(125)
+                        os.close(read_fd)
+                        for sig in STOP_SIGNALS:
+                            signal.signal(sig, signal.SIG_DFL)
+                        signal.pthread_sigmask(signal.SIG_SETMASK, mask - STOP_SIGNALS)
+                        os.execvp(cmd[0], cmd)
+                    except BaseException:
+                        os._exit(125)
+
+                foreground = False
+                stopped = False
+                status = None
+                try:
+                    os.setpgid(pid, pid)
+                    if signal.sigtimedwait(STOP_SIGNALS, 0) is not None:
+                        raise KeyboardInterrupt
+                    if before_start is not None:
+                        before_start()
+                    if signal.sigtimedwait(STOP_SIGNALS, 0) is not None:
+                        # The child has never been released from the pipe.
+                        if cancel_before_start is not None:
+                            cancel_before_start()
+                        raise KeyboardInterrupt
+                    os.tcsetpgrp(fd, pid)
+                    foreground = True
+                    os.write(write_fd, b"+")
+                    while True:
+                        done, child_status = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
+                        if done:
+                            if not os.WIFSTOPPED(child_status):
+                                status = child_status
+                                break
+                            # Do not let terminal job-control stop strand the
+                            # conversion or its foreground tty indefinitely.
+                            if not stopped:
+                                stopped = True
+                                os.kill(pid, signal.SIGINT)
+                            os.kill(pid, signal.SIGCONT)
+                        if (
+                            signal.sigtimedwait(STOP_SIGNALS, 0.1) is not None
+                            and not stopped
+                        ):
+                            stopped = True
+                            # The tty already delivers Ctrl+C to the child
+                            # group. Only parent-directed stops arrive here.
+                            try:
+                                os.kill(pid, signal.SIGINT)
+                            except ProcessLookupError:
+                                pass
+                finally:
+                    os.close(write_fd)
+                    write_fd = None
+                    try:
+                        if status is None:
+                            if foreground and not stopped:
+                                try:
+                                    os.kill(pid, signal.SIGINT)
+                                except ProcessLookupError:
+                                    pass
+                            os.waitpid(pid, 0)
+                    finally:
+                        if foreground:
+                            os.tcsetpgrp(fd, group)
+                if stopped or signal.sigtimedwait(STOP_SIGNALS, 0) is not None:
+                    raise KeyboardInterrupt
+                assert status is not None
+                return os.waitstatus_to_exitcode(status)
+            finally:
+                if write_fd is not None:
+                    os.close(write_fd)
+                os.close(read_fd)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def die(message: str) -> None:
     print("Error: " + message)
     sys.exit(1)
+
+
+def atomic_write(
+    path: str,
+    data: bytes,
+    *,
+    metadata=None,
+    no_replace=False,
+    key_provenance: bytes | None = None,
+) -> None:
+    directory, name = os.path.split(path)
+    if os.path.realpath(directory) != directory:
+        die(f"refusing to write through a symlink: {path}.")
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    tmp = ".beryllium-fde-" + uuid4().hex
+    created = False
+    try:
+        os.fsync(dir_fd)  # check directory sync before publication
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        created = True
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            if metadata is not None:
+                os.fchown(fd, metadata.st_uid, metadata.st_gid)
+                os.fchmod(fd, stat.S_IMODE(metadata.st_mode))
+            if key_provenance is not None:
+                os.setxattr(fd, KEY_PROVENANCE, key_provenance, os.XATTR_CREATE)
+            os.fsync(fd)
+        if no_replace:
+            # VFAT has no hard links. Require Linux renameat2 NOREPLACE
+            # rather than risking a check-then-replace of foreign state.
+            rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+            if rename is None:
+                die("atomic no-replace publication is unavailable.")
+                return
+            if rename(dir_fd, os.fsencode(tmp), dir_fd, os.fsencode(name), 1) != 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), path)
+        else:
+            os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created = False
+        os.fsync(dir_fd)
+    finally:
+        try:
+            if created:
+                os.unlink(tmp, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def read_config(path: str) -> tuple[str, os.stat_result]:
+    if os.path.realpath(path) != path:
+        die(f"unsupported symlink in configuration path {path}.")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            die(f"configuration is not a single-link regular file: {path}.")
+        return handle.read(), info
 
 
 def human_size(n: float) -> str:
@@ -200,7 +367,14 @@ def require_root() -> None:
 
 def require_bins(where: str) -> None:
     # where: "live environment" or a description of the target
-    missing = [b for b in REQUIRED_BINS if shutil.which(b) is None]
+    binaries = (
+        set(REQUIRED_BINS)
+        - {"dracut", "grub-install", "grub-mkconfig", "grub-script-check"}
+        | {"lsinitrd"}
+        if where == "live environment"
+        else set(REQUIRED_BINS)
+    )
+    missing = sorted(b for b in binaries if shutil.which(b) is None)
     if missing:
         die(f"missing required commands in the {where}: " + ", ".join(missing))
 
@@ -240,7 +414,7 @@ def partition_role(fstype: str | None) -> str | None:
     container, 'data' for any other known data holder -- and None for
     everything that must stay out of the decision: partitions without a
     recognizable filesystem (BIOS boot and similar system/non-data roles),
-    swap partitions (non-data by definition, so they never block a disk)
+    swap partitions (checked separately by the swap gate)
     and partitions of unknown type. Ignoring those is what keeps an
     unusual-but-harmless partition from blocking a valid disk, while a
     second known data partition always blocks it."""
@@ -286,7 +460,7 @@ def validate_target_layout(disk: str, esp_part: str, root_part: str) -> None:
 
     Exactly one FAT/ESP partition and exactly one btrfs partition, and no
     other partition that holds data. Partitions with a system/non-data
-    role (UEFI, BL, swap and friends) or an unknown type are ignored. The
+    role (UEFI, BL and friends) or an unknown type are ignored here. The
     mounted ESP and root must also be *those* two partitions -- this is
     what stops the live phase from pruning an ESP that is not the one on
     the target disk."""
@@ -298,6 +472,8 @@ def validate_target_layout(disk: str, esp_part: str, root_part: str) -> None:
     btrfs_parts = []
     extra = []
     for child in partitions:
+        if child.get("fstype") == "swap":
+            die(f"persistent swap partition on the target disk: /dev/{child['name']}.")
         role = partition_role(child.get("fstype"))
         name = "/dev/" + child["name"]
         if role == "esp":
@@ -508,7 +684,7 @@ def grub_target_for_machine() -> tuple[str, str]:
 
 def read_handoff(root_mnt: str) -> dict:
     path = root_mnt + HANDOFF_FILE
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or os.path.realpath(path) != path:
         die(
             "handoff file not found at "
             + path
@@ -624,16 +800,17 @@ def set_stage(ctx, stage: int) -> None:
 
 def persist_handoff(ctx) -> None:
     if not os.path.ismount(ROOT_MNT):
-        # mount_root picks the plain UUID source while the disk is not LUKS
+        # mount_root picks the selected partition while the disk is not LUKS
         # yet and the mapper source afterwards, so unlock the mapper first
         # when a previous stage already converted the disk
         if ctx.get("mapper"):
             open_mapper(ctx, None)
         mount_root(ctx)
+    require_owned_mount(ctx, ROOT_MNT)
     write_handoff(ROOT_MNT, ctx["handoff"])
 
 
-def mountinfo_targets() -> list[str] | None:
+def mountinfo_records() -> list[tuple[str, tuple[str, ...]]] | None:
     """Every mountpoint the kernel currently reports, from /proc/self/mountinfo.
 
     Returns None when the mount table cannot be read at all -- callers
@@ -645,12 +822,11 @@ def mountinfo_targets() -> list[str] | None:
         with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
             for line in handle:
                 fields = line.split()
-                if len(fields) < 5:
-                    continue
+                if len(fields) < 10 or "-" not in fields[6:]:
+                    return None
                 target = fields[4]
-                for code, char in (("\\040", " "), ("\\011", "\t"), ("\\134", "\\")):
-                    target = target.replace(code, char)
-                targets.append(target)
+                target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), target)
+                targets.append((target, tuple(fields)))
     except OSError:
         return None
     return targets
@@ -659,42 +835,68 @@ def mountinfo_targets() -> list[str] | None:
 def mounted_under(prefix: str) -> list[str] | None:
     """Mountpoints at or below prefix, deepest first -- or None when the
     mount table is unreadable and nothing can be established."""
-    targets = mountinfo_targets()
-    if targets is None:
+    records = mountinfo_records()
+    if records is None:
         return None
     prefix = os.path.abspath(prefix)
     hits = {
         target
-        for target in targets
+        for target, _ in records
         if target == prefix or target.startswith(prefix + os.sep)
     }
     return sorted(hits, key=lambda point: point.count(os.sep), reverse=True)
 
 
-def is_mounted(target: str) -> bool:
-    target = os.path.abspath(target)
-    targets = mountinfo_targets()
-    if targets is None:
-        # the mount table is unreadable: fall back to a stat-based check
-        # for this one target rather than claiming it is unmounted
-        return os.path.ismount(target)
-    return target in targets
+def exact_mounts(target: str) -> list[tuple[str, ...]]:
+    records = mountinfo_records()
+    if records is None:
+        die("cannot read mount identities; no teardown attempted.")
+        return []
+    return [record for path, record in records if path == target]
 
 
-def umount_retry(target: str) -> None:
+def require_owned_mount(ctx, target: str) -> None:
+    record = ctx["owned_mounts"].get(target)
+    if record is None or exact_mounts(target) != [record]:
+        die(f"mount at {target} is not the one created by this run.")
+
+
+def mount_owned(
+    ctx, target: str, source: str, fstypes: tuple[str, ...], fsroot: str, opts: str
+) -> None:
+    require_workspace(ctx)
+    if mounted_under(target) != [] or os.path.realpath(target) != target:
+        die(f"unexpected or unidentifiable pre-existing mount/path at {target}.")
+    run_required(["mount", "-t", fstypes[0], "-o", opts, source, target])
+    records = exact_mounts(target)
+    require_mount(target, source, fstypes, fsroot)
+    if len(records) != 1 or exact_mounts(target) != records:
+        die(f"cannot record the exact mount created at {target}.")
+    ctx["owned_mounts"][target] = records[0]
+
+
+def umount_retry(ctx, target: str) -> None:
     """Unmount target, retrying until it is really gone.
 
     A slow SD card or a busy filesystem can fail umount for minutes;
     giving up is never an option here, because an unmount failure would
     let later cleanup skip work -- or delete a tree that is still mounted."""
-    if not is_mounted(target):
-        return
     attempt = 0
-    while is_mounted(target):
+    while True:
+        current = exact_mounts(target)
+        below = mounted_under(target)
+        if not current and below == []:
+            ctx["owned_mounts"].pop(target, None)
+            return
+        if below != [target]:
+            die(
+                f"unexpected nested mounts or unreadable mount state at {target}; not unmounting."
+            )
+        require_owned_mount(ctx, target)
         attempt += 1
         result = run_command(["umount", target], capture_output=True)
-        if not is_mounted(target):
-            return
+        if not exact_mounts(target):
+            continue
         if attempt == 1 or attempt % 10 == 0:
             output = (result.stderr or "").strip() or (result.stdout or "").strip()
             detail = ": " + output.splitlines()[-1] if output else ""
@@ -705,29 +907,71 @@ def umount_retry(target: str) -> None:
         time.sleep(RETRY_DELAY)
 
 
-def mount_root(ctx) -> None:
-    if os.path.ismount(ROOT_MNT):
-        return
-    os.makedirs(ROOT_MNT, exist_ok=True)
-    if ctx["mapper"]:
-        source = MAPPER_DEV
-    else:
-        source = "UUID=" + ctx["handoff"]["btrfs_uuid"]
-    result = run_command(
-        ["mount", "-o", "subvol=@", source, ROOT_MNT], capture_output=True
+def require_mount(
+    target: str,
+    source: str,
+    fstypes: tuple[str, ...],
+    fsroot: str,
+    *,
+    containing: bool = False,
+    mountpoint: str | None = None,
+) -> None:
+    if os.path.realpath(target) != target:
+        die(f"mount path {target} traverses a symlink.")
+    result = run_required(
+        [
+            "findmnt",
+            "--json",
+            "--nofsroot",
+            "-o",
+            "TARGET,SOURCE,FSTYPE,FSROOT",
+            "--target" if containing else "--mountpoint",
+            target,
+        ],
+        capture_output=True,
     )
-    if result.returncode != 0:
-        # fall back to a subvol-less mount, but the endorsed layout has @
-        result2 = run_command(["mount", source, ROOT_MNT], capture_output=True)
-        if result2.returncode != 0:
-            if result.stderr:
-                print(result.stderr.strip())
-            die(f"cannot mount btrfs {source} at {ROOT_MNT}")
-        print("Warning: mounted without subvol=@; endorsed layout expects it.")
+    rows = json.loads(result.stdout)["filesystems"]
+    if len(rows) == 1:
+        row = rows[0]
+        actual = row.get("source") or ""
+        if (
+            row.get("target") == (mountpoint or target)
+            and actual.startswith("/dev/")
+            and os.path.realpath(actual) == os.path.realpath(source)
+            and row.get("fstype") in fstypes
+            and row.get("fsroot") == fsroot
+        ):
+            return
+    die(f"cannot prove {target} is backed by {source} at filesystem root {fsroot}.")
+
+
+def mount_root(ctx, *, readonly: bool = False) -> None:
+    source = MAPPER_DEV if ctx["mapper"] else ctx["p2"]
+    if ctx["mapper"]:
+        require_owned_mapper(ctx)
+    mounts = mounted_under(ROOT_MNT)
+    if mounts is None or os.path.realpath(ROOT_MNT) != ROOT_MNT:
+        die(f"cannot establish a safe mount path at {ROOT_MNT}.")
+        return
+    if ROOT_MNT not in mounts:
+        if mounts:
+            die(f"unexpected mounts below {ROOT_MNT}.")
+        os.makedirs(ROOT_MNT, exist_ok=True)
+        opts = "subvol=@,ro,nologreplay" if readonly else "subvol=@"
+        mount_owned(ctx, ROOT_MNT, source, ("btrfs",), "/@", opts)
+    require_owned_mount(ctx, ROOT_MNT)
+    for point in mounts:
+        require_owned_mount(ctx, point)
+    records = exact_mounts(ROOT_MNT)
+    if len(records) != 1 or ("ro" if readonly else "rw") not in records[0][5].split(
+        ","
+    ):
+        die("target root mount mode does not match the requested mode.")
+    require_mount(ROOT_MNT, source, ("btrfs",), "/@")
 
 
 def umount_root(ctx) -> None:
-    umount_retry(ROOT_MNT)
+    umount_retry(ctx, ROOT_MNT)
 
 
 def read_passfile() -> str | None:
@@ -796,79 +1040,68 @@ def mapper_is_ours(ctx, backing: str | None = None) -> bool:
     return os.path.realpath(backing) == os.path.realpath(ctx["p2"])
 
 
+def block_devno(path: str) -> int:
+    info = os.stat(path)
+    if not stat.S_ISBLK(info.st_mode):
+        raise ValueError(f"not a block device: {path}")
+    return info.st_rdev
+
+
+def sysfs_block_integer(path: str, field: str) -> int:
+    devno = block_devno(path)
+    with open(
+        f"/sys/dev/block/{os.major(devno)}:{os.minor(devno)}/{field}", encoding="ascii"
+    ) as handle:
+        return int(handle.read())
+
+
+def mapper_identity(ctx) -> tuple[int, int, int]:
+    devno = block_devno(MAPPER_DEV)
+    sequence = sysfs_block_integer(MAPPER_DEV, "diskseq")
+    backing = mapper_backing_device()
+    if not backing or not mapper_is_ours(ctx, backing) or sequence <= 0:
+        raise ValueError("cannot prove mapper backing identity")
+    return devno, sequence, block_devno(backing)
+
+
+def require_owned_mapper(ctx) -> None:
+    if ctx.get("owned_mapper") is None or mapper_identity(ctx) != ctx["owned_mapper"]:
+        die(f"{MAPPER_DEV} is not the mapping created by this run.")
+
+
 def open_mapper(ctx, passphrase: str | None) -> None:
-    # the marker in ctx only says the disk is LUKS now; the mapper itself
-    # may still be closed (it is right after the encrypt stage), so check
-    # the real device node before deciding there is nothing to do
-    if os.path.exists(MAPPER_DEV):
-        # an existing /dev/mapper/cryptroot is not necessarily ours: prove
-        # it maps this run's target partition before reusing it, so a
-        # foreign or unidentifiable mapping is never used
-        backing = mapper_backing_device()
-        if not mapper_is_ours(ctx, backing):
-            detail = (
-                f"it maps {backing}"
-                if backing
-                else "its backing device cannot be determined"
-            )
-            die(
-                f"{MAPPER_DEV} already exists but is not backed by "
-                f"{ctx['p2']} ({detail}); refusing to use a mapping this "
-                "tool does not own."
-            )
-        ctx["mapper"] = MAPPER_NAME
+    if ctx.get("owned_mapper") is not None or os.path.lexists(MAPPER_DEV):
+        require_owned_mapper(ctx)
         return
-    for attempt in range(3):
-        if passphrase is None:
-            passphrase = read_passfile()
-        if passphrase is None:
-            passphrase = ask_passphrase("LUKS passphrase: ")
+    if passphrase is not None:
         write_passfile(passphrase)
-        result = run_command(
-            ["cryptsetup", "open", "--key-file", PASSFILE, ctx["p2"], MAPPER_NAME],
-            capture_output=True,
-        )
-        if result.returncode == 0:
-            ctx["mapper"] = MAPPER_NAME
-            return
-        print("Wrong passphrase or open failed, try again.")
-        passphrase = None
-        # forget the rejected passphrase so the next attempt prompts again
-        drop_passfile()
-    die("could not open the LUKS container after 3 attempts")
+    ensure_passfile(ctx["p2"])
+    run_required(
+        [
+            "cryptsetup",
+            "open",
+            "--key-slot",
+            "0",
+            "--key-file",
+            PASSFILE,
+            ctx["p2"],
+            MAPPER_NAME,
+        ]
+    )
+    ctx["owned_mapper"] = mapper_identity(ctx)
+    ctx["mapper"] = MAPPER_NAME
 
 
 def close_mapper(ctx) -> None:
-    """Close the mapping this run opened, after proving it is ours.
-
-    Only a mapping proven to be backed by ctx['p2'] is ever closed; a
-    foreign or unidentifiable one aborts the run instead of being torn
-    down, and a marker left behind by a container that is no longer
-    mapped simply clears. On a real close failure ctx['mapper'] stays
-    set, so cleanup() can retry."""
-    if not ctx.get("mapper"):
-        return
-    backing = mapper_backing_device()
-    if backing is None:
-        # nothing mapped any more; there is nothing to close
-        ctx["mapper"] = None
-        return
-    if not mapper_is_ours(ctx, backing):
-        detail = (
-            f"it maps {backing}"
-            if backing
-            else "its backing device cannot be determined"
-        )
-        die(
-            f"refusing to close {MAPPER_NAME}: {detail}, not {ctx['p2']}; "
-            "this mapping does not belong to this run."
-        )
+    require_owned_mapper(ctx)
     result = run_command(["cryptsetup", "close", MAPPER_NAME], capture_output=True)
     if result.returncode != 0:
         output = (result.stderr or "").strip() or (result.stdout or "").strip()
         detail = ": " + output.splitlines()[-1] if output else ""
         die(f"could not close {MAPPER_NAME}{detail}; refusing to continue.")
-    ctx["mapper"] = None
+    if os.path.lexists(MAPPER_DEV):
+        die(f"{MAPPER_DEV} still exists after close.")
+    ctx["owned_mapper"] = None
 
 
 # ---------------------------------------------------------------- prepare ---
@@ -904,6 +1137,199 @@ def check_no_existing_rd_luks() -> None:
             "regenerate grub.cfg before running prepare again -- this "
             "check does not modify the configuration."
         )
+
+
+def require_boot_on_root(root_mnt: str, root_device: str) -> None:
+    boot = root_mnt.rstrip("/") + "/boot"
+    require_mount(
+        boot, root_device, ("btrfs",), "/@", containing=True, mountpoint=root_mnt
+    )
+    mounts = mounted_under(boot)
+    if mounts is None or any(point != boot + "/efi" for point in mounts):
+        die(
+            "/boot and its payloads must be on @, with only /boot/efi mounted separately."
+        )
+    ids = [
+        run_required(
+            ["btrfs", "inspect-internal", "rootid", path], capture_output=True
+        ).stdout.strip()
+        for path in (root_mnt, boot)
+    ]
+    if not ids[0].isdigit() or ids[0] != ids[1]:
+        die("/boot is not in the active @ subvolume.")
+
+
+def fstab_rows(content: str, path: str) -> list[tuple[int, str, str, str, str]]:
+    rows = []
+    for lineno, line in enumerate(content.splitlines(), 1):
+        fields = line.strip().split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        if len(fields) < 4:
+            die(f"{path}:{lineno}: malformed fstab entry.")
+        source, target, fstype, opts = (
+            re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), x) for x in fields[:4]
+        )
+        rows.append((lineno, source, os.path.normpath(target), fstype, opts))
+    return rows
+
+
+def validate_fstab_swap(rows, path: str, disk: str, root_uuid: str) -> None:
+    def block_source(source: str) -> str:
+        tag = re.fullmatch(r"(UUID|LABEL|PARTUUID|PARTLABEL)=(.+)", source)
+        if tag and "/" not in tag[2] and tag[2] not in (".", ".."):
+            return f"/dev/disk/by-{tag[1].lower()}/{tag[2]}"
+        return source
+
+    for lineno, source, _, fstype, _ in rows:
+        if fstype != "swap":
+            continue
+        dev = block_source(source)
+        if re.fullmatch(r"/dev/zram[0-9]+", source):
+            # A zram device need not exist in the live environment.
+            # This does not inspect optional zram writeback configuration.
+            continue
+        if source.startswith("/") and not source.startswith("/dev/"):
+            if os.path.normpath(source) != source:
+                die(f"{path}:{lineno}: ambiguous swapfile path.")
+            mounts = [
+                row
+                for row in rows
+                if row[3] != "swap"
+                and row[2].startswith("/")
+                and (
+                    row[2] == "/" or source == row[2] or source.startswith(row[2] + "/")
+                )
+            ]
+            nearest = max((len(row[2]) for row in mounts), default=0)
+            owners = [row for row in mounts if len(row[2]) == nearest]
+            if len(owners) != 1 or {"bind", "rbind"}.intersection(
+                owners[0][4].split(",")
+            ):
+                die(f"{path}:{lineno}: cannot establish swapfile backing filesystem.")
+                return
+            owner = owners[0]
+            target_root = path.removesuffix("/etc/fstab")
+            if os.path.realpath(target_root + source) != target_root + source:
+                die(f"{path}:{lineno}: symlinked swapfile path is unsupported.")
+            if owner[1] == "UUID=" + root_uuid and owner[3] == "btrfs":
+                continue  # the normal target fstab subvolume gate also checks this mount
+            dev = block_source(owner[1])
+        if not dev.startswith("/dev/"):
+            die(f"{path}:{lineno}: cannot resolve configured swap backing storage.")
+        block_devno(dev)  # unresolved tags and absent disks are not evidence of safety
+        parents = run_required(
+            [
+                "lsblk",
+                "--inverse",
+                "--noheadings",
+                "--raw",
+                "--paths",
+                "--output",
+                "NAME,TYPE",
+                dev,
+            ],
+            capture_output=True,
+        ).stdout
+        ancestry = [line.split() for line in parents.splitlines()]
+        if not ancestry or any(len(row) != 2 for row in ancestry):
+            die(f"{path}:{lineno}: cannot establish swap block-device ancestry.")
+        disks = {block_devno(name) for name, kind in ancestry if kind == "disk"}
+        if not disks or block_devno(disk) in disks:
+            die(
+                f"{path}:{lineno}: swap is on the target disk outside encrypted root, or its disk is unknown."
+            )
+
+
+def validate_target_fstab(
+    root_mnt: str,
+    root_device: str,
+    root_part: str,
+    esp_part: str,
+    root_uuid: str,
+    esp_uuid: str,
+    old_root: str,
+    listed: str,
+    disk: str,
+) -> None:
+    expected_subvols = {
+        "/": "@",
+        "/home": "@home",
+        "/var/log": "@log",
+        "/var/cache": "@cache",
+        "/var/cache/pacman/pkg": "@pkg",
+        "/swap": "@swap",
+        "/.snapshots": "@.snapshots",
+    }
+    ids = {
+        path: ident
+        for ident, path in re.findall(r"^ID (\d+) .*?\bpath (.+)$", listed, re.M)
+    }
+    fs_source = "UUID=" + root_uuid
+    esp_source = "UUID=" + esp_uuid
+    root_aliases = {fs_source, root_device, root_part, old_root}
+    for dev in {root_device, root_part}:
+        for key in ("LABEL", "PARTUUID", "PARTLABEL", "UUID"):
+            value = lsblk_value(dev, key)
+            if value:
+                root_aliases.add(f"{key}={value}")
+                root_aliases.add(f"/dev/disk/by-{key.lower()}/{value}")
+    esp_aliases = {esp_source, esp_part}
+    for key in ("LABEL", "PARTUUID", "PARTLABEL", "UUID"):
+        value = lsblk_value(esp_part, key)
+        if value:
+            esp_aliases.add(f"{key}={value}")
+            esp_aliases.add(f"/dev/disk/by-{key.lower()}/{value}")
+
+    seen = set()
+    path = root_mnt.rstrip("/") + "/etc/fstab"
+    content, _ = read_config(path)
+    rows = fstab_rows(content, path)
+    for lineno, source, target, fstype, opts in rows:
+        if fstype == "swap":
+            continue
+        real = os.path.realpath(source) if source.startswith("/dev/") else source
+        is_root = source in root_aliases or real in {
+            os.path.realpath(root_device),
+            os.path.realpath(root_part),
+        }
+        is_esp = source in esp_aliases or real == os.path.realpath(esp_part)
+        if target not in {"/", "/boot/efi", "/boot"} and not target.startswith(
+            "/boot/"
+        ):
+            if not is_root and not is_esp:
+                continue  # unrelated mounts are not part of the target layout
+        options = opts.split(",")
+        subvol = [
+            item.split("=", 1)[1] for item in options if item.startswith("subvol=")
+        ]
+        subvol_id = [
+            item.split("=", 1)[1] for item in options if item.startswith("subvolid=")
+        ]
+        wanted = expected_subvols.get(target)
+        if target == "/boot/efi":
+            valid = (
+                source == esp_source
+                and fstype in ESP_FSTYPES
+                and not (subvol or subvol_id)
+            )
+        else:
+            valid = (
+                wanted in ids
+                and source == fs_source
+                and fstype == "btrfs"
+                and subvol in ([wanted], ["/" + str(wanted)])
+                and (not subvol_id or subvol_id == [ids[wanted]])
+            )
+        if not valid or target in seen or {"bind", "rbind"}.intersection(options):
+            die(
+                f"{path}:{lineno}: unsupported source or subvolume for {target}; "
+                "use the target filesystem UUID and endorsed mount layout."
+            )
+        seen.add(target)
+    if not {"/", "/boot/efi"}.issubset(seen):
+        die(f"{path}: expected UUID-based entries for / and /boot/efi.")
+    validate_fstab_swap(rows, path, disk, root_uuid)
 
 
 def prepare(args: argparse.Namespace) -> None:
@@ -953,26 +1379,12 @@ def prepare(args: argparse.Namespace) -> None:
     # data partition, and the mounted ESP/root really are those two --
     # otherwise the live phase could prune the wrong ESP.
     validate_target_layout(disk, esp_part, part)
+    require_boot_on_root("/", part)
+    require_mount("/boot/efi", esp_part, ESP_FSTYPES, "/")
 
     target, boot_name = grub_target_for_machine()
-    for module in ("cryptodisk.mod", "luks2.mod", "pbkdf2.mod"):
-        if not os.path.isfile(f"/usr/lib/grub/{target}/{module}"):
-            die(
-                f"grub module {module} missing from /usr/lib/grub/{target}/; "
-                "The installed grub build cannot unlock LUKS."
-            )
-
     require_bins("installed system")
-
-    # do_chroot() runs 'dracut-rebuild' inside this target, so the
-    # installed system has to ship it; it is checked here, not in
-    # REQUIRED_BINS, because the live ISO itself need not provide it
-    if shutil.which("dracut-rebuild") is None:
-        die(
-            "missing required command on the installed system: dracut-rebuild "
-            "(the initramfs rebuild during conversion runs it in the chroot)."
-            " A Beryllium OS dracut is REQUIRED."
-        )
+    preflight_boot_inputs("", target)
 
     # A multi-device btrfs would be edited through a device this tool
     # never sees; prove (read-only) that the root filesystem is
@@ -1041,6 +1453,12 @@ def prepare(args: argparse.Namespace) -> None:
 
     btrfs_uuid = lsblk_value(part, "UUID")
     esp_uuid = lsblk_value(esp_part, "UUID")
+    if btrfs_uuid is None or esp_uuid is None:
+        die("cannot read the root and ESP filesystem UUIDs.")
+        return
+    validate_target_fstab(
+        "/", part, part, esp_part, btrfs_uuid, esp_uuid, part, subvol_list, disk
+    )
 
     handoff = {
         "tool": "beryllium-fde",
@@ -1130,7 +1548,7 @@ def validate_layout(
     btrfs root -- or the single LUKS container of an interrupted
     conversion -- and no other partition that holds data. Partitions with
     a system/non-data role (BIOS boot, swap and friends) or an unknown
-    type stay out of the decision entirely."""
+    type stay out of this decision; persistent swap gets a separate check."""
     children = partition_children(disk)
     if len(children) < 2:
         die(
@@ -1144,6 +1562,8 @@ def validate_layout(
     luks_parts = []
     extra = []
     for child in children:
+        if child.get("fstype") == "swap":
+            die(f"persistent swap partition on the target disk: /dev/{child['name']}.")
         role = partition_role(child.get("fstype"))
         if role == "esp":
             esp_parts.append(child)
@@ -1197,11 +1617,69 @@ def validate_layout(
     raise AssertionError("unreachable: die() exits the process")
 
 
+def btrfs_device_size(ctx) -> tuple[str, int]:
+    output = run_required(
+        ["btrfs", "filesystem", "show", "--raw", ROOT_MNT], capture_output=True
+    ).stdout
+    rows = re.findall(
+        r"^\s*devid\s+(\d+)\s+size\s+(\d+)\s+used\s+\d+\s+path\s+(\S+)\s*$",
+        output,
+        re.M,
+    )
+    source = MAPPER_DEV if ctx["mapper"] else ctx["p2"]
+    if (
+        re.findall(r"Total devices\s+(\d+)", output) == ["1"]
+        and len(rows) == 1
+        and int(rows[0][0]) > 0
+        and block_devno(rows[0][2]) == block_devno(source)
+    ):
+        return rows[0][0], int(rows[0][1])
+    die("cannot establish the exact size of the single target Btrfs device.")
+    raise AssertionError("unreachable: die() exits the process")
+
+
+def require_shrink_target(ctx) -> int:
+    target = ctx["handoff"].get("tail_target_bytes")
+    size = run_required(
+        ["lsblk", "-bdno", "SIZE", ctx["p2"]], capture_output=True
+    ).stdout.strip()
+    if (
+        type(target) is not int
+        or target < MIN_FREE_BYTES
+        or target % 4096
+        or not size.isdecimal()
+        or target + TAIL_SHRINK_BYTES > int(size)
+    ):
+        die(
+            "missing or invalid absolute Btrfs shrink target. If this is an older "
+            "tail checkpoint, verify the filesystem and tail room offline against "
+            "the backup before proceeding; no further resize or encryption attempted."
+        )
+        raise AssertionError("unreachable: die() exits the process")
+    return target
+
+
 def do_tail_room(ctx) -> None:
     mount_root(ctx)
-    print(f"Shrinking btrfs by {TAIL_SHRINK} to vacate the device tail...")
+    devid, actual = btrfs_device_size(ctx)
+    if "tail_target_bytes" not in ctx["handoff"]:
+        ctx["handoff"]["tail_target_bytes"] = actual - TAIL_SHRINK_BYTES
+        require_shrink_target(ctx)
+        persist_handoff(ctx)  # write the absolute target BEFORE resizing
+        # A bootstrap mount deliberately does not replay Btrfs's tree log.
+        # Commit the target to a transaction, not just the fsync log.
+        run_required(["btrfs", "filesystem", "sync", ROOT_MNT])
+    target = require_shrink_target(ctx)
+    if actual == target:
+        umount_root(ctx)
+        return
+    if actual != target + TAIL_SHRINK_BYTES:
+        die(
+            f"Btrfs size {actual} is neither the original size nor the recorded target {target}; refusing to resize."
+        )
+    print(f"Shrinking btrfs to {target} bytes to vacate the device tail...")
     result = run_command(
-        ["btrfs", "filesystem", "resize", "-" + TAIL_SHRINK, ROOT_MNT],
+        ["btrfs", "filesystem", "resize", f"{devid}:{target}", ROOT_MNT],
         capture_output=True,
     )
     if result.returncode != 0:
@@ -1213,6 +1691,8 @@ def do_tail_room(ctx) -> None:
             "(btrfs balance start <mount>) or free up space, then re-run "
             "this tool; nothing else was changed."
         )
+    if btrfs_device_size(ctx) != (devid, target):
+        die("Btrfs size after resize does not match the recorded target.")
     umount_root(ctx)
 
 
@@ -1244,39 +1724,65 @@ def reencrypt_pending(device: str) -> str:
         ["cryptsetup", "luksDump", "--dump-json-metadata", device],
         capture_output=True,
     )
-    if result.returncode != 0:
-        return REENCRYPT_UNKNOWN
-    output = result.stdout or ""
-    start = output.find("{")
-    end = output.rfind("}")
-    if start < 0 or end <= start:
+    if result.returncode != 0 or result.stderr.strip():
         return REENCRYPT_UNKNOWN
     try:
-        metadata = json.loads(output[start : end + 1])
+        metadata = json.loads(result.stdout)
     except ValueError:
         return REENCRYPT_UNKNOWN
-
-    def strings_of(node: object) -> list[str]:
-        if isinstance(node, str):
-            return [node]
-        if isinstance(node, list):
-            return [item for entry in node for item in strings_of(entry)]
-        if isinstance(node, dict):
-            return [item for entry in node.values() for item in strings_of(entry)]
-        return []
-
+    if not isinstance(metadata, dict):
+        return REENCRYPT_UNKNOWN
     config = metadata.get("config")
-    requirements = config.get("requirements") if isinstance(config, dict) else None
-    if requirements is not None and any(
-        "reencrypt" in name for name in strings_of(requirements)
-    ):
-        return REENCRYPT_PENDING
     segments = metadata.get("segments")
-    if isinstance(segments, dict):
-        for segment in segments.values():
-            flags = segment.get("flags") if isinstance(segment, dict) else None
-            if flags and "in-reencryption" in flags:
-                return REENCRYPT_PENDING
+    keyslots = metadata.get("keyslots")
+    if (
+        not isinstance(config, dict)
+        or not isinstance(segments, dict)
+        or not segments
+        or not isinstance(keyslots, dict)
+    ):
+        return REENCRYPT_UNKNOWN
+    requirements = config.get("requirements", {})
+    if not isinstance(requirements, dict) or set(requirements) - {"mandatory"}:
+        return REENCRYPT_UNKNOWN
+    mandatory = requirements.get("mandatory", [])
+    known = {
+        "offline-reencrypt",
+        "online-reencrypt",
+        "online-reencrypt-v2",
+        "online-reencrypt-v3",
+    }
+    if not isinstance(mandatory, list) or any(
+        not isinstance(x, str) or x not in known for x in mandatory
+    ):
+        return REENCRYPT_UNKNOWN
+    pending = bool(mandatory)
+    for segment in segments.values():
+        if not isinstance(segment, dict) or segment.get("type") not in (
+            "crypt",
+            "linear",
+        ):
+            return REENCRYPT_UNKNOWN
+        flags = segment.get("flags", [])
+        if not isinstance(flags, list) or any(
+            not isinstance(flag, str) for flag in flags
+        ):
+            return REENCRYPT_UNKNOWN
+        if "in-reencryption" in flags:
+            pending = True
+    if not keyslots or any(
+        not isinstance(slot, dict) or slot.get("type") not in ("luks2", "reencrypt")
+        for slot in keyslots.values()
+    ):
+        return REENCRYPT_UNKNOWN
+    if pending:
+        return REENCRYPT_PENDING
+    if (
+        len(segments) != 1
+        or any(s["type"] != "crypt" or s.get("flags") for s in segments.values())
+        or any(slot["type"] != "luks2" for slot in keyslots.values())
+    ):
+        return REENCRYPT_UNKNOWN
     return REENCRYPT_CLEAR
 
 
@@ -1290,83 +1796,173 @@ def ensure_passfile(device: str) -> None:
     for _ in range(3):
         if read_passfile() is None:
             write_passfile(ask_passphrase("LUKS passphrase: "))
-        result = run_command(
-            ["cryptsetup", "open", "--test-passphrase", "--key-file", PASSFILE, device],
-            capture_output=True,
-        )
-        if result.returncode == 0:
+        if test_key_slot(device, PASSFILE, 0):
             return
-        print("Wrong passphrase or unlock failed, try again.")
+        print("Passphrase did not unlock slot 0; try again.")
         drop_passfile()
     die("could not unlock the LUKS container after 3 attempts")
 
 
-def resume_reencrypt(device: str) -> bool:
-    """Force an interrupted in-place reencryption to run to completion.
+INTENT_MNT = WORKDIR + "/conversion-esp"
+INTENT_NAME = "beryllium-fde-conversion.json"
 
-    Returns True when the loop ended with metadata proving the reencryption
-    finished (or when recovery was attempted on an unreadable state), and
-    False when a successful metadata read proves there is nothing to
-    resume. An unreadable state is never treated as 'nothing to resume':
-    the loop keeps retrying until a successful metadata read settles it."""
-    state = reencrypt_pending(device)
-    if state == REENCRYPT_CLEAR:
-        return False
-    if state == REENCRYPT_PENDING:
-        print(f"Unfinished reencryption detected on {device}; resuming it now.")
-    else:
-        print(
-            f"Could not read the reencryption state of {device}; "
-            "treating it as unfinished and recovering."
+
+def intent_identity(ctx) -> dict:
+    fields = {
+        "ptuuid": lsblk_value(ctx["disk"], "PTUUID"),
+        "disk_serial": lsblk_value(ctx["disk"], "SERIAL") or "",
+        "root_partuuid": lsblk_value(ctx["p2"], "PARTUUID"),
+        "esp_partuuid": lsblk_value(ctx["esp_part"], "PARTUUID"),
+        "esp_uuid": lsblk_value(ctx["esp_part"], "UUID"),
+    }
+    if any(not value for key, value in fields.items() if key != "disk_serial"):
+        die("cannot establish disk and partition identifiers for conversion intent.")
+    if any(
+        lsblk_value(ctx[key], "PKNAME") != os.path.basename(ctx["disk"])
+        for key in ("p2", "esp_part")
+    ):
+        die("conversion partitions are no longer on the selected disk.")
+    return {"version": 1, **fields}
+
+
+def conversion_intent(
+    ctx, *, create: dict | None = None, cancel: dict | None = None
+) -> dict | None:
+    mounts = mounted_under(INTENT_MNT)
+    if mounts is None or mounts or os.path.realpath(INTENT_MNT) != INTENT_MNT:
+        die("cannot establish an unused mount path for conversion intent.")
+    os.makedirs(INTENT_MNT, exist_ok=True)
+    mount_owned(
+        ctx,
+        INTENT_MNT,
+        ctx["esp_part"],
+        ESP_FSTYPES,
+        "/",
+        "rw" if create or cancel else "ro",
+    )
+    try:
+        require_mount(INTENT_MNT, ctx["esp_part"], ESP_FSTYPES, "/")
+        if mounted_under(INTENT_MNT) != [INTENT_MNT]:
+            die("cannot establish an unshadowed ESP mount for conversion intent.")
+        entry = esp_entry(INTENT_MNT, (INTENT_NAME,), optional=True)
+        path = os.path.join(INTENT_MNT, entry or INTENT_NAME)
+        identity = intent_identity(ctx)
+        if create is not None:
+            if any(create[k] != identity[k] for k in identity):
+                die("target identity changed before writing conversion intent.")
+            atomic_write(path, json.dumps(create).encode("utf-8"), no_replace=True)
+        record = read_conversion_intent(path, identity)
+        if create is not None and record != create:
+            die("conversion intent changed or disappeared after publication.")
+        if cancel is not None:
+            if entry is None or record != cancel:
+                die(
+                    "conversion intent changed before cancellation; leaving it untouched."
+                )
+            require_owned_mount(ctx, INTENT_MNT)
+            os.unlink(path)  # unmount below flushes the removal
+            return None
+        return record
+    finally:
+        umount_retry(ctx, INTENT_MNT)
+
+
+def read_conversion_intent(path: str, identity: dict) -> dict | None:
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        mapping = dict(pairs)
+        if len(mapping) != len(pairs):
+            raise ValueError("duplicate key in conversion intent")
+        return mapping
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = handle.read(4097)
+        if len(data) > 4096:
+            raise ValueError("conversion intent exceeds size limit")
+        record = json.loads(data, object_pairs_hook=unique)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        die(f"cannot read conversion intent: {error}; inspect the disk offline.")
+        return None
+    if (
+        not isinstance(record, dict)
+        or set(record) != set(identity) | {"luks_uuid", "btrfs_uuid"}
+        or any(
+            type(record[k]) is not type(identity[k]) or record[k] != identity[k]
+            for k in identity
         )
-    ensure_passfile(device)
-    attempt = 0
-    while True:
-        state = reencrypt_pending(device)
-        if state == REENCRYPT_CLEAR:
-            break
-        attempt += 1
-        result = None
-        if state == REENCRYPT_PENDING:
-            result = run_command(
-                [
-                    "cryptsetup",
-                    "reencrypt",
-                    "--resume-only",
-                    "--key-file",
-                    PASSFILE,
-                    device,
-                ],
-                capture_output=True,
+        or any(
+            not isinstance(record[k], str)
+            or not re.fullmatch(
+                r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", record[k]
             )
-            if result.returncode == 0:
-                continue
-        if attempt == 1 or attempt % 10 == 0:
-            if state == REENCRYPT_PENDING and result is not None:
-                output = (result.stderr or "").strip() or (result.stdout or "").strip()
-                if output:
-                    print(output.splitlines()[-1])
-                # a hard cut (crash, power loss) can leave the reencryption
-                # journal needing recovery before it can carry on
-                print(
-                    f"Reencryption still unfinished (attempt {attempt}); "
-                    "trying cryptsetup repair, then waiting and retrying..."
-                )
-            else:
-                print(
-                    f"Reencryption state still unreadable (attempt {attempt}); "
-                    "trying cryptsetup repair, then waiting and retrying..."
-                )
-        run_command(
-            ["cryptsetup", "repair", "--key-file", PASSFILE, device],
-            capture_output=True,
+            for k in ("luks_uuid", "btrfs_uuid")
         )
-        time.sleep(RETRY_DELAY)
-    print("Reencryption finished.")
-    return True
+    ):
+        die(
+            "conversion intent does not match the selected disk or schema; inspect it offline."
+        )
+        return None
+    return record
+
+
+def resume_reencrypt(ctx, luks_uuid: str) -> dict | None:
+    device = ctx["p2"]
+    state = reencrypt_pending(device)
+    if state == REENCRYPT_UNKNOWN:
+        die(
+            f"cannot determine reencryption state on {device}; no recovery attempted. "
+            "Keep the disk offline, verify its identity against your backup and inspect "
+            "the cryptsetup metadata before attempting expert recovery."
+        )
+    intent = conversion_intent(ctx)
+    if intent is not None and intent["luks_uuid"] != luks_uuid:
+        die(
+            "conversion intent does not name this LUKS container; no recovery attempted."
+        )
+    if state == REENCRYPT_CLEAR:
+        return intent
+    if intent is None:
+        die(
+            f"pending reencryption on {device} lacks a verified conversion intent; "
+            "identify the disk from your backup and seek offline cryptsetup recovery. "
+            "Do not create a replacement intent or reinitialize reencryption."
+        )
+        raise AssertionError("unreachable: die() exits the process")
+    require_target_offline(ctx)
+    if any(intent[key] != value for key, value in intent_identity(ctx).items()):
+        die("disk or partition identity changed before reencryption resume.")
+    if reencrypt_pending(device) != REENCRYPT_PENDING:
+        die("reencryption state changed before resume; re-run to inspect it again.")
+    if (
+        run_required(
+            ["cryptsetup", "luksUUID", device], capture_output=True
+        ).stdout.strip()
+        != luks_uuid
+    ):
+        die("LUKS UUID changed before reencryption resume.")
+    print(f"Resuming identified, unfinished reencryption on {device}.")
+    result = run_reencrypt(["cryptsetup", "reencrypt", "--resume-only", device])
+    if result != 0 or reencrypt_pending(device) != REENCRYPT_CLEAR:
+        die(
+            "reencryption could not be verified complete. Keep the disk offline; "
+            "inspect the cryptsetup error, then retry with the correct passphrase "
+            "or seek expert recovery. No automatic repair was attempted."
+        )
+    return intent
 
 
 def do_encrypt(ctx) -> None:
+    mount_root(ctx)
+    handoff_before = read_handoff(ROOT_MNT)
+    if handoff_before != ctx["handoff"]:
+        die("handoff changed before encryption.")
+    fstab_before = check_mounted_target(ctx)
+    if btrfs_device_size(ctx)[1] != require_shrink_target(ctx):
+        die(
+            "Btrfs size does not match the recorded shrink target; refusing to encrypt."
+        )
     umount_root(ctx)
     # State can go stale between the initial gate and here (an automount,
     # a stray swap or mapping could have appeared while earlier stages
@@ -1375,24 +1971,31 @@ def do_encrypt(ctx) -> None:
     require_target_offline(ctx)
     print(f"\nEncrypting {ctx['p2']} in place (LUKS2, pbkdf2 keyslot for GRUB).")
     print("This moves every byte of the partition and takes a while.")
-    print("It can be interrupted; this tool resumes it automatically.")
+    print("Enter the new GRUB passphrase at cryptsetup's prompt.")
+    intent = {
+        **intent_identity(ctx),
+        "luks_uuid": str(uuid4()),
+        "btrfs_uuid": ctx["handoff"]["btrfs_uuid"],
+    }
+    if any(
+        intent[key] != ctx["handoff"].get(key, "")
+        for key in ("ptuuid", "disk_serial", "esp_uuid")
+    ):
+        die("disk or ESP identity changed since handoff validation.")
 
-    while True:
-        passphrase = ask_passphrase("New LUKS passphrase (this is what GRUB asks): ")
-        if not passphrase:
-            # the only rejection: anything non-empty that cryptsetup
-            # accepts is a valid passphrase -- no minimum length
-            print("Passphrase must not be empty.")
-            continue
-        if len(passphrase) < 8:
-            # non-blocking hint only
-            print("Warning: short passphrase; it is the only secret GRUB checks.")
-        repeat = ask_passphrase("Repeat passphrase: ")
-        if passphrase == repeat:
-            break
-        print("Passphrases do not match, try again.")
+    def prepare_launch() -> None:
+        ctx["intent"] = conversion_intent(ctx, create=intent)
+        require_target_offline(ctx)
+        if (
+            any(intent[key] != value for key, value in intent_identity(ctx).items())
+            or device_fstype(ctx["p2"]) != "btrfs"
+            or lsblk_value(ctx["p2"], "UUID") != intent["btrfs_uuid"]
+        ):
+            die("target identity or plaintext signature changed before encryption.")
 
-    write_passfile(passphrase)
+    def cancel_launch() -> None:
+        require_target_offline(ctx)
+        conversion_intent(ctx, cancel=intent)
 
     cmd = [
         "cryptsetup",
@@ -1404,115 +2007,90 @@ def do_encrypt(ctx) -> None:
         "pbkdf2",
         "--reduce-device-size",
         REDUCE_SIZE,
-        "--new-keyfile",
-        PASSFILE,
+        "--uuid",
+        intent["luks_uuid"],
+        "--verify-passphrase",
         ctx["p2"],
     ]
-    print("Running: " + " ".join(cmd))
-    interactive_used = False
-    interrupted = False
-    try:
-        failed = run_command(cmd).returncode != 0
-    except KeyboardInterrupt:
-        interrupted = True
-        failed = True
-        print("\nReencryption interrupted; resuming it to completion instead.")
-
-    if failed and not interrupted:
-        # older cryptsetup builds may not know --new-keyfile; fall back to
-        # letting cryptsetup prompt for the passphrase itself
-        interactive_used = True
-        print("Falling back to cryptsetup's own passphrase prompt...")
-        interactive = [
-            "cryptsetup",
-            "reencrypt",
-            "--encrypt",
-            "--type",
-            "luks2",
-            "--pbkdf",
-            "pbkdf2",
-            "--reduce-device-size",
-            REDUCE_SIZE,
-            ctx["p2"],
-        ]
-        try:
-            failed = run_command(interactive).returncode != 0
-        except KeyboardInterrupt:
-            interrupted = True
-            failed = True
-            print("\nReencryption interrupted; resuming it to completion instead.")
-
-    if failed:
-        # the conversion died half way through: force the recorded
-        # reencryption to run to completion now instead of printing the
-        # manual 'cryptsetup reencrypt --resume' instruction
-        if not resume_reencrypt(ctx["p2"]):
-            die(
-                "reencrypt failed and the LUKS metadata records no interrupted "
-                "reencryption to resume; nothing else was changed. Re-run this "
-                "tool to start the conversion again."
-            )
-        # resume validated PASSFILE against the container, so the remaining
-        # stages can keep using the passphrase file as it is
-    elif interactive_used:
-        # interactive path: passphrase known only to cryptsetup; keep a copy
-        # for later stages by asking again (still rejecting only empties)
-        while True:
-            passphrase = ask_passphrase(
-                "Re-enter the passphrase (needed for the remaining stages): "
-            )
-            if passphrase:
-                break
-            print("Passphrase must not be empty.")
-        write_passfile(passphrase)
+    if (
+        run_reencrypt(
+            cmd, before_start=prepare_launch, cancel_before_start=cancel_launch
+        )
+        != 0
+    ):
+        die(
+            "encryption did not finish. Leave the conversion intent in place and "
+            "rerun from the live ISO to inspect the state without reinitializing."
+        )
 
     luks_uuid = run_required(
         ["cryptsetup", "luksUUID", ctx["p2"]], capture_output=True
     ).stdout.strip()
+    if (
+        luks_uuid != intent["luks_uuid"]
+        or reencrypt_pending(ctx["p2"]) != REENCRYPT_CLEAR
+    ):
+        die(
+            "cannot verify the expected LUKS UUID and completed reencryption; stopping."
+        )
+    open_mapper(ctx, None)
+    mount_root(ctx)
+    if (
+        read_handoff(ROOT_MNT) != handoff_before
+        or check_mounted_target(ctx) != fstab_before
+    ):
+        die(
+            "handoff or fstab changed after mounting the encrypted root; inspect offline."
+        )
     ctx["handoff"]["luks_uuid"] = luks_uuid
-    ctx["mapper"] = MAPPER_NAME  # marker: device is now LUKS
     print(f"Encryption complete. LUKS UUID: {luks_uuid}")
 
 
 def do_reclaim(ctx) -> None:
     open_mapper(ctx, None)
     mount_root(ctx)
-    print("Growing the filesystem back over the header area...")
-    run_required(["btrfs", "filesystem", "resize", "1:max", ROOT_MNT])
+    devid, actual = btrfs_device_size(ctx)
+    size = sysfs_block_integer(MAPPER_DEV, "size") * 512  # Linux sysfs units
+    logical = sysfs_block_integer(MAPPER_DEV, "queue/logical_block_size")
+    superblock = run_required(
+        ["btrfs", "inspect-internal", "dump-super", MAPPER_DEV], capture_output=True
+    ).stdout
+    sectors = re.findall(r"^sectorsize\s+([0-9]+)\s*$", superblock, re.M)
+    if len(sectors) != 1:
+        die("cannot establish Btrfs sector alignment for reclaim.")
+        return
+    sector = int(sectors[0])
+    if (
+        logical < 512
+        or sector < logical
+        or sector % logical
+        or sector & (sector - 1)
+        or size % logical
+    ):
+        die("unsupported Btrfs or mapper sector alignment for reclaim.")
+    maximum = size - size % sector
+    if not 0 < actual <= maximum or actual % sector:
+        die("Btrfs size is inconsistent with mapper capacity; refusing reclaim.")
+    if actual != maximum:
+        print("Growing the filesystem to the aligned mapper capacity...")
+        run_required(["btrfs", "filesystem", "resize", f"{devid}:{maximum}", ROOT_MNT])
+    if btrfs_device_size(ctx) != (devid, maximum):
+        die("Btrfs reclaim did not reach the verified mapper capacity.")
 
 
 def slot_present(device: str, slot: int) -> bool:
-    """True when LUKS metadata lists SLOT as an active keyslot.
-
-    Read-only: parses the JSON metadata from 'cryptsetup luksDump'."""
-    result = run_command(
-        ["cryptsetup", "luksDump", "--dump-json-metadata", device],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        return False
-    output = result.stdout or ""
-    start = output.find("{")
-    end = output.rfind("}")
-    if start < 0 or end <= start:
-        return False
-    try:
-        metadata = json.loads(output[start : end + 1])
-    except ValueError:
-        return False
-    return str(slot) in (metadata.get("keyslots") or {})
+    return str(slot) in luks_keyslots(device)
 
 
 def luks_keyslots(device: str) -> list[str]:
-    """The active keyslots of DEVICE as a sorted list of slot strings.
-
-    Dies when the LUKS metadata cannot be read or parsed: an unreadable
-    layout must never be modified."""
+    """Return the active slots, or stop on indeterminate metadata."""
+    if reencrypt_pending(device) != REENCRYPT_CLEAR:
+        die(f"metadata on {device} does not describe a completed LUKS2 conversion.")
     result = run_command(
         ["cryptsetup", "luksDump", "--dump-json-metadata", device],
         capture_output=True,
     )
-    if result.returncode != 0:
+    if result.returncode != 0 or result.stderr.strip():
         output = (result.stderr or "").strip() or (result.stdout or "").strip()
         die(
             "cannot read the LUKS metadata of "
@@ -1520,24 +2098,30 @@ def luks_keyslots(device: str) -> list[str]:
             + (" (" + output.splitlines()[-1] + ")" if output else "")
             + "; refusing to enroll a keyslot."
         )
-    output = result.stdout or ""
-    start = output.find("{")
-    end = output.rfind("}")
-    if start < 0 or end <= start:
-        die(
-            "cannot parse the LUKS metadata of "
-            + device
-            + "; refusing to enroll a keyslot."
-        )
     try:
-        metadata = json.loads(output[start : end + 1])
+        metadata = json.loads(result.stdout)
     except ValueError:
         die(
             "cannot parse the LUKS metadata of "
             + device
             + "; refusing to enroll a keyslot."
         )
-    return sorted(metadata.get("keyslots") or {}, key=int)
+        raise
+    slots = metadata.get("keyslots") if isinstance(metadata, dict) else None
+    if not isinstance(slots, dict) or any(
+        not re.fullmatch(r"0|[1-9][0-9]*", k)
+        or not isinstance(v, dict)
+        or v.get("type") != "luks2"
+        or not isinstance(v.get("kdf"), dict)
+        for k, v in slots.items()
+    ):
+        die(
+            f"invalid or unsupported LUKS keyslot metadata on {device}; no mutation attempted."
+        )
+        raise AssertionError("unreachable: die() exits the process")
+    if "0" in slots and slots["0"]["kdf"].get("type") != "pbkdf2":
+        die(f"slot 0 on {device} does not use PBKDF2; it will not be modified.")
+    return sorted(slots, key=int)
 
 
 def require_only_slot0(device: str) -> None:
@@ -1583,9 +2167,13 @@ def require_no_unexpected_slots(device: str) -> None:
         )
 
 
-def test_key_slot(device: str, keyfile: str, slot: int) -> bool:
-    """True when KEYFILE opens DEVICE's keyslot SLOT (read-only check)."""
-    result = run_command(
+def test_key_slot(
+    device: str, keyfile: str, slot: int, *, pass_fds: tuple[int, ...] = ()
+) -> bool:
+    """Return False only for a definite rejection of this slot's credential."""
+    if not slot_present(device, slot):
+        die(f"slot {slot} absent on {device}; cannot probe its credential.")
+    result = subprocess.run(
         [
             "cryptsetup",
             "open",
@@ -1596,9 +2184,24 @@ def test_key_slot(device: str, keyfile: str, slot: int) -> bool:
             keyfile,
             device,
         ],
+        pass_fds=pass_fds,
+        text=True,
         capture_output=True,
+        check=False,
+        env={**os.environ, "LC_ALL": "C"},
     )
-    return result.returncode == 0
+    if result.returncode == 0 and not result.stderr.strip():
+        return True
+    if (
+        result.returncode == 2
+        and not result.stdout.strip()
+        and result.stderr.strip() == "No key available with this passphrase."
+    ):
+        return False
+    die(
+        f"indeterminate credential probe for slot {slot} on {device}; refusing to continue."
+    )
+    raise AssertionError("unreachable: die() exits the process")
 
 
 def enroll_key_slot(ctx, keyfile: str) -> None:
@@ -1611,7 +2214,12 @@ def enroll_key_slot(ctx, keyfile: str) -> None:
     than 0 or 1 aborts instead of being overwritten."""
     require_no_unexpected_slots(ctx["p2"])
     ensure_passfile(ctx["p2"])
+    if keyfile != ctx["root_mnt"] + KEYFILE_INSTALLED or read_key_copy(keyfile) is None:
+        die("slot enrollment requires an existing durable keyfile.")
     if slot_present(ctx["p2"], 1):
+        if test_key_slot(ctx["p2"], keyfile, 1):
+            return  # preserve a working slot regardless of its KDF
+        require_key_provenance(ctx, keyfile)
         print("Slot 1 holds an unusable key; replacing it with the canonical keyfile.")
         run_required(
             [
@@ -1623,176 +2231,135 @@ def enroll_key_slot(ctx, keyfile: str) -> None:
                 PASSFILE,
             ]
         )
+    require_key_provenance(ctx, keyfile)
+    require_only_slot0(ctx["p2"])
     run_required(
         [
             "cryptsetup",
             "luksAddKey",
             "--key-slot",
+            "0",
+            "--new-key-slot",
             "1",
+            "--pbkdf",
+            "pbkdf2",
             ctx["p2"],
             keyfile,
             "--key-file",
             PASSFILE,
         ]
     )
-    print("Slot 1 now holds the canonical keyfile (argon2id).")
+    print("Slot 1 now holds the canonical keyfile (PBKDF2).")
 
 
 def write_key_copy(path: str, blob: bytes) -> None:
-    """Atomically write the 64-byte blob to PATH, mode 0600, durable.
+    atomic_write(path, blob, no_replace=True)
 
-    The bytes go to a temporary file in the same directory, are fsynced,
-    renamed over PATH and the directory is fsynced too, so a crash or
-    power loss can never leave a truncated or half-written keyfile
-    behind -- the durable installed copy especially must survive."""
-    directory = os.path.dirname(path) or "."
-    tmp_path = os.path.join(directory, "." + os.path.basename(path) + ".tmp")
+
+KEY_PROVENANCE = "trusted.beryllium-fde-key-v1"
+
+
+def key_provenance(ctx, blob: bytes) -> bytes:
+    intent = ctx.get("intent")
+    if not intent or (
+        intent["luks_uuid"] != ctx["handoff"]["luks_uuid"]
+        or intent["btrfs_uuid"] != ctx["handoff"]["btrfs_uuid"]
+    ):
+        die("no matching conversion intent for key provenance; inspect offline.")
+    return json.dumps(
+        [intent, hashlib.sha256(blob).hexdigest()], sort_keys=True
+    ).encode("ascii")
+
+
+def read_key_copy(path: str, *, provenance_ctx=None) -> bytes | None:
+    """The 64-byte key stored at PATH, or None only when absent."""
+    require_key_directory(os.path.dirname(path))
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(blob)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-        dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def read_key_copy(path: str) -> bytes | None:
-    """The 64-byte key stored at PATH, or None when absent/wrong size."""
-    try:
-        with open(path, "rb") as handle:
-            blob = handle.read()
-    except OSError:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return None
-    if len(blob) != 64:
-        return None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+        ):
+            die(f"keyfile is not private, root-owned and regular: {path}.")
+        blob = handle.read(65)
+        if len(blob) != 64:
+            die(
+                f"invalid keyfile length at {path}; refusing to overwrite or enroll it."
+            )
+        if provenance_ctx is not None:
+            try:
+                stored = os.getxattr(fd, KEY_PROVENANCE)
+            except OSError:
+                stored = None
+            if stored != key_provenance(provenance_ctx, blob):
+                die(
+                    "installed key provenance is missing or mismatched; no migration or enrollment attempted."
+                )
     return blob
 
 
+def require_key_directory(directory: str) -> None:
+    if os.path.realpath(directory) != directory:
+        die(f"key directory traverses a symlink: {directory}.")
+    while directory != "/":
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            pass  # the generated key directory may not exist yet
+        else:
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & 0o022
+            ):
+                die(f"untrusted key directory or ancestor: {directory}.")
+        directory = os.path.dirname(directory)
+
+
+def require_key_provenance(ctx, path: str) -> None:
+    if read_key_copy(path, provenance_ctx=ctx) is None:
+        die("installed key required for enrollment is absent.")
+
+
 def reconcile_keyfile(ctx) -> None:
-    """Reconcile the live KEYFILE and the installed copy with LUKS slot 1.
-
-    The live copy under /run and the durable copy inside the encrypted
-    root may disagree (a restarted run, an interrupted stage). Neither is
-    trusted blindly: when they differ, each candidate is tested against
-    slot 1 with a read-only --test-passphrase and the one that actually
-    unlocks the container becomes the canonical key, overwriting the
-    other copy with it. When neither candidate works -- or the agreed
-    key no longer opens slot 1 -- slot 1 is re-enrolled from the
-    installed copy (preferred) or the live copy, authorized by slot 0's
-    passphrase via ensure_passfile(). The key is never regenerated here.
-
-    Invariant afterwards: slot 1 and the durable installed copy hold
-    exactly the same 64 bytes."""
+    """Keep a proven working slot; refuse divergence or unproven replacement."""
     mount_root(ctx)
     installed_path = ctx["root_mnt"] + KEYFILE_INSTALLED
     live_blob = read_key_copy(KEYFILE)
     installed_blob = read_key_copy(installed_path)
-    if live_blob is None and installed_blob is None:
-        return
-    if live_blob is not None and live_blob == installed_blob:
-        # the copies agree: they are the canonical key unless slot 1
-        # disagrees, which is tested below just like a differing pair
-        working = [(KEYFILE, live_blob)]
-        print("Live and installed keyfiles are identical.")
-    else:
-        working = []
-        for label, path, blob in (
-            ("installed copy " + installed_path, installed_path, installed_blob),
-            ("live copy " + KEYFILE, KEYFILE, live_blob),
-        ):
-            if blob is None:
-                continue
-            if test_key_slot(ctx["p2"], path, 1):
-                working.append((path, blob))
-                print(f"{label} opens LUKS slot 1.")
-        if working:
-            # the installed copy is checked first, so it wins whenever
-            # both candidates would unlock the slot
-            path, blob = working[0]
-            print(f"Adopting {path} as the canonical keyfile.")
-            if blob != live_blob:
-                write_key_copy(KEYFILE, blob)
-            if blob != installed_blob:
-                write_key_copy(installed_path, blob)
-            return
-        if not working:
-            if not slot_present(ctx["p2"], 1):
-                # nothing is enrolled yet, so "neither works" just means
-                # the enrollment stage has not run; keep the copies as
-                # they are and let that stage enroll the live copy
-                return
-            # neither candidate unlocks an existing slot 1: re-enroll from the
-            # installed copy when it exists, otherwise the live copy. The
-            # durable installed copy is made correct BEFORE the slot is
-            # re-enrolled, so the invariant never has to be repaired by
-            # rewriting the durable copy after luksAddKey.
-            if installed_blob is not None:
-                canonical = installed_blob
-                print("Neither keyfile opens slot 1; re-enrolling the installed copy.")
-            elif live_blob is not None:
-                canonical = live_blob
-                print("Neither keyfile opens slot 1; re-enrolling the live copy.")
-            else:
-                # both copies are gone: nothing to re-enroll from
-                return
-            write_key_copy(KEYFILE, canonical)
-            if read_key_copy(installed_path) != canonical:
-                write_key_copy(installed_path, canonical)
-            enroll_key_slot(ctx, installed_path)
-            return
-
-    # single agreed candidate: it must actually open slot 1
-    path, blob = working[0]
-    if test_key_slot(ctx["p2"], path, 1):
-        return
     if not slot_present(ctx["p2"], 1):
-        # nothing enrolled yet: the enrollment stage will add this key
+        require_key_provenance(ctx, installed_path)
+        if live_blob != installed_blob:
+            die("live and installed key copies differ before enrollment.")
         return
-    print("The keyfile does not open slot 1; re-enrolling it.")
-    enroll_key_slot(ctx, path)
+    if installed_blob is None:
+        if live_blob is not None and test_key_slot(ctx["p2"], KEYFILE, 1):
+            write_key_copy(installed_path, live_blob)
+        else:
+            die("slot 1 exists but no installed or proven live key is available.")
+        return
+    if live_blob != installed_blob:
+        die("live and installed key copies differ; inspect offline.")
+    if test_key_slot(ctx["p2"], installed_path, 1):
+        return
+    enroll_key_slot(ctx, installed_path)
 
 
 def install_keyfile(ctx) -> str:
-    """Install the 64-byte key into the encrypted root, mode 0600.
-
-    Called while the target root is mounted, right after generation (and
-    again before enrollment): the live copy under /run dies with cleanup()
-    on every run, so this copy inside the encrypted root is the durable
-    one that later runs recover. The durable copy is replaced only while
-    slot 1 is absent; once slot 1 exists it is never 'refreshed' with
-    different bytes -- a disagreement can only be resolved through
-    reconcile_keyfile() against the container."""
-    with open(KEYFILE, "rb") as handle:
-        blob = handle.read()
-    if len(blob) != 64:
-        die(f"keyfile {KEYFILE} is {len(blob)} bytes, expected exactly 64.")
+    """Check that the already published key can be used for enrollment."""
     mount_root(ctx)
     installed = ctx["root_mnt"] + KEYFILE_INSTALLED
-    if read_key_copy(installed) == blob:
-        # provably identical bytes: nothing to rewrite
-        return installed
-    if slot_present(ctx["p2"], 1):
-        # slot 1 already holds the enrolled key: which copy is canonical
-        # is decided against the container, never by overwriting the
-        # durable copy with this run's live bytes
-        reconcile_keyfile(ctx)
-        if read_key_copy(installed) is None:
-            die(f"installed keyfile {installed} missing after reconciliation.")
-        return installed
-    os.makedirs(os.path.dirname(installed), exist_ok=True)
-    write_key_copy(installed, blob)
+    blob = read_key_copy(installed)
+    if blob is None or read_key_copy(KEYFILE) != blob:
+        die("installed key missing or different from the live key; inspect offline.")
+    if not slot_present(ctx["p2"], 1):
+        require_key_provenance(ctx, installed)
     return installed
 
 
@@ -1804,18 +2371,15 @@ def ensure_keyfile(ctx) -> str | None:
     from the copy installed into the encrypted root -- the key is never
     regenerated, because slot 1 must keep holding exactly these 64 bytes.
     Returns None when no keyfile has been generated yet."""
-    if os.path.isfile(KEYFILE):
-        with open(KEYFILE, "rb") as handle:
-            if len(handle.read()) == 64:
-                return KEYFILE
+    if read_key_copy(KEYFILE) is not None:
+        return KEYFILE
     mount_root(ctx)
     installed = ctx["root_mnt"] + KEYFILE_INSTALLED
-    if not os.path.isfile(installed):
+    blob = read_key_copy(installed)
+    if blob is None:
         return None
-    with open(installed, "rb") as handle:
-        blob = handle.read()
-    if len(blob) != 64:
-        die(f"installed keyfile {installed} is {len(blob)} bytes, expected 64.")
+    if not slot_present(ctx["p2"], 1):
+        require_key_provenance(ctx, installed)
     write_key_copy(KEYFILE, blob)
     print("Recovered keyfile from " + installed + " into " + KEYFILE + ".")
     return KEYFILE
@@ -1823,7 +2387,25 @@ def ensure_keyfile(ctx) -> str | None:
 
 def do_keygen(ctx) -> None:
     if ensure_keyfile(ctx) is None:
-        write_key_copy(KEYFILE, os.urandom(64))
+        require_only_slot0(ctx["p2"])
+        installed = ctx["root_mnt"] + KEYFILE_INSTALLED
+        blob = os.urandom(64)
+        provenance = key_provenance(ctx, blob)
+        directory = os.path.dirname(installed)
+        require_key_directory(directory)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        # Publish key and provenance on the SAME inode. Sync the parent
+        # as well in case this run just created cryptsetup-keys.d.
+        atomic_write(installed, blob, no_replace=True, key_provenance=provenance)
+
+        parent_fd = os.open(
+            os.path.dirname(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        write_key_copy(KEYFILE, blob)
         print("Generated 64-byte keyfile at " + KEYFILE)
     else:
         print("Keyfile already present; reusing it (never regenerated).")
@@ -1873,19 +2455,7 @@ def do_enroll(ctx) -> None:
         # BEFORE luksAddKey, so a crash between the two leaves a
         # consistent state that the next run can simply resume
         installed = install_keyfile(ctx)
-        run_required(
-            [
-                "cryptsetup",
-                "luksAddKey",
-                "--key-slot",
-                "1",
-                ctx["p2"],
-                KEYFILE,
-                "--key-file",
-                PASSFILE,
-            ]
-        )
-        print("Keyfile enrolled as slot 1 (argon2id).")
+        enroll_key_slot(ctx, installed)
     else:
         # already-enrolled state: the durable installed copy is never
         # rewritten after the slot exists; it is only created when missing
@@ -1912,43 +2482,103 @@ def do_enroll(ctx) -> None:
     print("Both keyslots verified (slot 0 passphrase, slot 1 keyfile).")
 
 
-def do_config(ctx) -> None:
-    path = ctx["root_mnt"] + "/etc/default/grub"
-    if not os.path.isfile(path):
-        die(f"{path} not found; is this really a Beryllium OS install?")
-    rd_param = f"rd.luks.name={ctx['handoff']['luks_uuid']}=cryptroot"
+def render_grub_defaults(path: str, content: str, luks_uuid: str | None) -> str:
+    rd_param = f"rd.luks.name={luks_uuid}=cryptroot"
     rd_options = "rd.luks.options=discard"
-
-    with open(path, "r", encoding="utf-8") as handle:
-        lines = handle.read().splitlines()
-
     new_lines = []
-    have_cryptodisk = False
-    have_cmdline = False
-    for line in lines:
+    seen = set()
+    for line in content.splitlines():
         stripped = line.strip()
-        if stripped.startswith("GRUB_ENABLE_CRYPTODISK="):
-            new_lines.append("GRUB_ENABLE_CRYPTODISK=y")
-            have_cryptodisk = True
+        if not stripped or stripped.startswith("#"):
+            new_lines.append(line)
             continue
-        if stripped.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
-            match = re.match(r'GRUB_CMDLINE_LINUX_DEFAULT="(.*)"\s*$', line)
-            inner = match.group(1) if match else stripped.split("=", 1)[1].strip('"')
-            tokens = [t for t in inner.split() if not t.startswith("rd.luks.")]
-            tokens.extend((rd_param, rd_options))
-            new_lines.append('GRUB_CMDLINE_LINUX_DEFAULT="' + " ".join(tokens) + '"')
-            have_cmdline = True
+        var, sep, value = stripped.partition("=")
+        if (
+            not sep
+            or not re.fullmatch(r"GRUB_[A-Z0-9_]+", var)
+            or var in seen
+            or not re.fullmatch(
+                r"""(?:[a-zA-Z0-9_.,:/=@%+-]*|(["'])[a-zA-Z0-9_.,:/=@%+ \t-]*\1)""",
+                value,
+            )
+        ):
+            die(
+                f"unsupported or duplicate GRUB assignment in {path}; expected literal GRUB_* settings."
+            )
+        seen.add(var)
+        if var == "GRUB_ENABLE_CRYPTODISK":
+            new_lines.append("GRUB_ENABLE_CRYPTODISK=y")
+            continue
+        if var.startswith("GRUB_CMDLINE_LINUX"):
+            match = re.fullmatch(r"""(["'])([a-zA-Z0-9_.,:/=@%+ \t-]*)\1""", value)
+            if match is None:
+                die(
+                    f"unsupported assignment to {var} in {path}; use a literal quoted cmdline."
+                )
+                raise AssertionError("unreachable")
+            tokens = []
+            for token in match[2].split():
+                if is_luks_arg(token):
+                    if luks_uuid is None or token not in (rd_param, rd_options):
+                        die(f"conflicting LUKS boot argument in {var} in {path}.")
+                    continue
+                tokens.append(token)
+            if var == "GRUB_CMDLINE_LINUX":
+                tokens.extend((rd_param, rd_options))
+            new_lines.append(f'{var}="' + " ".join(tokens) + '"')
             continue
         new_lines.append(line)
-
-    if not have_cryptodisk:
+    if "GRUB_ENABLE_CRYPTODISK" not in seen:
         new_lines.append("GRUB_ENABLE_CRYPTODISK=y")
-    if not have_cmdline:
-        new_lines.append(f'GRUB_CMDLINE_LINUX_DEFAULT="{rd_param} {rd_options}"')
+    if "GRUB_CMDLINE_LINUX" not in seen:
+        new_lines.append(f'GRUB_CMDLINE_LINUX="{rd_param} {rd_options}"')
+    return "\n".join(new_lines) + "\n"
 
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(new_lines) + "\n")
-    print(f"Updated {path}: cryptodisk enabled, {rd_param} set.")
+
+def is_luks_arg(arg: str) -> bool:
+    return bool(re.match(r"(?:rd\.)?luks(?:[.=]|$)|cryptdevice(?:=|$)", arg))
+
+
+def preflight_boot_inputs(
+    root_mnt: str, target: str, luks_uuid: str | None = None
+) -> None:
+    path = root_mnt + "/etc/default/grub"
+    content, _ = read_config(path)
+    render_grub_defaults(path, content, luks_uuid)
+    for binary in (
+        "grub-install",
+        "grub-mkconfig",
+        "grub-script-check",
+        "dracut",
+        "dracut-rebuild",
+    ):
+        target_bin = root_mnt + "/usr/bin/" + binary
+        if (
+            os.path.realpath(target_bin) != target_bin
+            or not os.path.isfile(target_bin)
+            or not os.access(target_bin, os.X_OK)
+        ):
+            die(f"required target executable not found: /usr/bin/{binary}.")
+    for module in ("cryptodisk.mod", "luks2.mod", "pbkdf2.mod"):
+        if not os.path.isfile(f"{root_mnt}/usr/lib/grub/{target}/{module}"):
+            die(f"required target GRUB module not found: {target}/{module}.")
+
+
+def require_live_lsinitrd() -> None:
+    result = run_required(["lsinitrd", "--help"], capture_output=True)
+    if not re.search(
+        r"(?m)^\s*-f,\s*--file\s+<filename>", result.stdout + result.stderr
+    ):
+        die("live lsinitrd does not advertise supported raw member extraction.")
+
+
+def do_config(ctx) -> None:
+    path = ctx["root_mnt"] + "/etc/default/grub"
+    content, metadata = read_config(path)
+    rendered = render_grub_defaults(path, content, ctx["handoff"]["luks_uuid"])
+
+    atomic_write(path, rendered.encode("utf-8"), metadata=metadata)
+    print(f"Updated {path}: cryptodisk and cryptroot kernel arguments set.")
 
 
 def do_dracut_conf(ctx) -> None:
@@ -1960,8 +2590,7 @@ def do_dracut_conf(ctx) -> None:
     for name in sorted(os.listdir(conf_dir)):
         if not name.endswith(".conf"):
             continue
-        with open(os.path.join(conf_dir, name), "r", encoding="utf-8") as handle:
-            content = handle.read()
+        content, _ = read_config(os.path.join(conf_dir, name))
         if KEYFILE_INSTALLED in content:
             existing_keyfile_line = True
         if re.search(r'add_dracutmodules\+?=\s*"?\s*.*\bcrypt\b', content):
@@ -1969,17 +2598,22 @@ def do_dracut_conf(ctx) -> None:
 
     target_conf = os.path.join(conf_dir, "00-crypto.conf")
     lines = []
-    if os.path.isfile(target_conf):
-        with open(target_conf, "r", encoding="utf-8") as handle:
-            lines = [l for l in handle.read().splitlines() if l.strip()]
+    metadata = None
+    if os.path.lexists(target_conf):
+        content, metadata = read_config(target_conf)
+        lines = content.splitlines()
 
     if not existing_crypt_module:
         lines.append('add_dracutmodules+=" crypt btrfs "')
     if not existing_keyfile_line:
         lines.append(f'install_items+=" {KEYFILE_INSTALLED} "')
 
-    with open(target_conf, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(dict.fromkeys(lines)) + "\n")
+    atomic_write(
+        target_conf,
+        ("\n".join(lines) + "\n").encode("utf-8"),
+        metadata=metadata,
+        no_replace=metadata is None,
+    )
     print(
         f"dracut config ensured in {target_conf} "
         f"(existing confs were scanned for conflicts)."
@@ -1987,11 +2621,7 @@ def do_dracut_conf(ctx) -> None:
 
 
 def do_chroot(ctx) -> None:
-    esp_mnt = ctx["root_mnt"] + "/boot/efi"
-    os.makedirs(esp_mnt, exist_ok=True)
-    if not os.path.ismount(esp_mnt):
-        run_required(["mount", ctx["esp_part"], esp_mnt])
-        ctx["esp_mounted"] = True
+    ensure_esp_mounted(ctx)
 
     # every Beryllium OS system ships the dracut-rebuild wrapper; it picks
     # the right kernel(s) and dracut options for this install, so a bare
@@ -2014,74 +2644,116 @@ def do_chroot(ctx) -> None:
     )
 
 
-def ensure_esp_mounted(ctx) -> None:
-    """Make sure ctx['esp_part'] is mounted at <root>/boot/efi.
-
-    Stages after the chroot stage (ESP prune, verification) assume the ESP
-    is mounted, but cleanup() from an interrupted earlier run leaves it
-    unmounted, so a resumed run has to mount it again before they touch
-    it. When something already occupies that mountpoint, its source must
-    be this run's ESP -- never a different device."""
+def ensure_esp_mounted(ctx) -> str:
+    mount_root(ctx)
     esp_mnt = ctx["root_mnt"] + "/boot/efi"
-    if os.path.ismount(esp_mnt):
-        result = run_required(
-            ["findmnt", "-no", "SOURCE", esp_mnt], capture_output=True
-        )
-        mounted = result.stdout.strip().split("[", 1)[0]
-        if os.path.realpath(mounted) != os.path.realpath(ctx["esp_part"]):
-            die(
-                f"{esp_mnt} is mounted from {mounted}, not from "
-                f"{ctx['esp_part']}; the ESP mount does not match the "
-                "target disk."
-            )
-        return
-    os.makedirs(esp_mnt, exist_ok=True)
-    run_required(["mount", ctx["esp_part"], esp_mnt])
+    mounts = mounted_under(ctx["root_mnt"] + "/boot")
+    if mounts is None or any(point != esp_mnt for point in mounts):
+        die("cannot establish /boot has no mounts other than the target ESP.")
+        raise AssertionError("unreachable: die() exits the process")
+    if os.path.realpath(esp_mnt) != esp_mnt:
+        die(f"{esp_mnt} traverses a symlink.")
+    if esp_mnt not in mounts:
+        os.makedirs(esp_mnt, exist_ok=True)
+        mount_owned(ctx, esp_mnt, ctx["esp_part"], ESP_FSTYPES, "/", "rw")
+    require_owned_mount(ctx, esp_mnt)
+    require_mount(esp_mnt, ctx["esp_part"], ESP_FSTYPES, "/")
+    if lsblk_value(ctx["esp_part"], "UUID") != ctx["handoff"]["esp_uuid"]:
+        die("mounted ESP filesystem UUID no longer matches the handoff.")
+    if mounted_under(esp_mnt) != [esp_mnt]:
+        die("cannot prove there are no nested mounts under the target ESP.")
+    return esp_mnt
+
+
+def esp_entry(root: str, parts: tuple[str, ...], *, optional=False) -> str | None:
+    """Return the exact spelling from enumeration, not VFAT's lookup alias."""
+    path = root
+    for index, part in enumerate(parts):
+        with os.scandir(path) as entries:
+            matches = [entry for entry in entries if entry.name.lower() == part.lower()]
+        if not matches and optional:
+            return None
+        final = index == len(parts) - 1
+        if len(matches) != 1 or not (
+            matches[0].is_file(follow_symlinks=False)
+            if final
+            else matches[0].is_dir(follow_symlinks=False)
+        ):
+            die(f"missing or ambiguous ESP entry: {'/'.join(parts)}.")
+            return None
+        path = matches[0].path
+    return os.path.relpath(path, root)
+
+
+def verified_intent_entry(ctx, esp_root: str) -> str | None:
+    entry = esp_entry(esp_root, (INTENT_NAME,), optional=True)
+    expected = ctx.get("intent")
+    if (entry is None) != (expected is None) or (
+        entry is not None
+        and read_conversion_intent(os.path.join(esp_root, entry), intent_identity(ctx))
+        != expected
+    ):
+        die("ESP conversion intent changed; refusing to remove it or prune the ESP.")
+    return entry
+
+
+def require_esp_inventory(esp_root: str, keep_rel: str, intent_rel: str | None) -> None:
+    def walk_error(error: OSError) -> None:
+        die(f"cannot enumerate the target ESP: {error}")
+
+    parts = keep_rel.split("/")
+    expected = {"/".join(parts[:end]) for end in range(1, len(parts) + 1)}
+    if intent_rel is not None:
+        expected.add(intent_rel)
+    remaining = {
+        os.path.relpath(os.path.join(directory, name), esp_root)
+        for directory, dirs, files in os.walk(esp_root, onerror=walk_error)
+        for name in dirs + files
+    }
+    if remaining != expected:
+        die(f"ESP inventory does not match the retained paths: {sorted(remaining)}")
 
 
 def do_prune(ctx) -> None:
+    # Do not delete alternatives until the retained EFI and its payloads
+    # have passed the same gate used at completion.
+    keep_rel = do_verify(ctx)
+    esp_root = ensure_esp_mounted(ctx)
+    if esp_entry(esp_root, ("EFI", "BOOT", ctx["handoff"]["boot_name"])) != keep_rel:
+        die("the verified ESP fallback path changed before prune.")
+    keep_files = {keep_rel}
+    intent_rel = verified_intent_entry(ctx, esp_root)
+    if intent_rel is not None:
+        keep_files.add(intent_rel)
+
+    def prune_dir(directory: str) -> int:
+        require_owned_mount(ctx, esp_root)
+        if mounted_under(esp_root) != [esp_root]:
+            die("target ESP mount layout changed during prune; stopping.")
+        if os.path.realpath(directory) != directory:
+            die(f"refusing to descend into {directory}: not a direct ESP path.")
+        removed = 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                rel = os.path.relpath(entry.path, esp_root)
+                if mounted_under(esp_root) != [esp_root]:
+                    die("target ESP mount layout changed during prune; stopping.")
+                if entry.is_dir(follow_symlinks=False):
+                    removed += prune_dir(entry.path)
+                    if keep_rel.startswith(rel + "/"):
+                        continue
+                    os.rmdir(entry.path)
+                elif rel not in keep_files:
+                    os.unlink(entry.path)
+                else:
+                    continue
+                removed += 1
+        return removed
+
+    removed = prune_dir(esp_root)
     ensure_esp_mounted(ctx)
-    boot_name = ctx["handoff"]["boot_name"]
-    keep_rel = "EFI/BOOT/" + boot_name
-    keep_abs = os.path.join(ROOT_MNT, "boot/efi", keep_rel)
-    if not os.path.isfile(keep_abs):
-        die(f"{keep_rel} not found on the ESP after grub-install; aborting prune.")
-
-    esp_root = os.path.realpath(ROOT_MNT + "/boot/efi")
-    removed = 0
-    for dirpath, dirnames, filenames in os.walk(esp_root, topdown=False):
-        for filename in filenames:
-            full = os.path.join(dirpath, filename)
-            rel = os.path.relpath(full, esp_root)
-            if rel == keep_rel:
-                continue
-            if not os.path.realpath(full).startswith(esp_root):
-                continue  # never touch anything outside the ESP
-            os.unlink(full)
-            removed += 1
-        for dirname in dirnames:
-            full = os.path.join(dirpath, dirname)
-            rel = os.path.relpath(full, esp_root)
-            if rel == keep_rel or keep_rel.startswith(rel + "/"):
-                continue
-            if not os.path.realpath(full).startswith(esp_root):
-                continue
-            os.rmdir(full)
-            removed += 1
-
-    remaining = []
-    for dirpath, dirnames, filenames in os.walk(esp_root):
-        for filename in filenames:
-            remaining.append(os.path.relpath(os.path.join(dirpath, filename), esp_root))
-    if remaining != [keep_rel]:
-        die(f"ESP prune incomplete; still present: {remaining}")
-    print(f"ESP reduced to exactly {keep_rel} ({removed} entries removed).")
-
-    # remember whether the embedded cryptomount config made it into the EFI
-    with open(keep_abs, "rb") as handle:
-        blob = handle.read()
-    token = b"cryptomount -u " + ctx["handoff"]["luks_uuid"].encode()
-    ctx["efi_has_cryptomount"] = token in blob
+    require_esp_inventory(esp_root, keep_rel, intent_rel)
+    print(f"ESP prune retained {keep_rel} ({removed} entries removed).")
 
 
 def uuid_forms(uuid: str) -> set[str]:
@@ -2094,46 +2766,123 @@ def uuid_forms(uuid: str) -> set[str]:
     return {value, value.replace("-", "")}
 
 
-def grub_cfg_initramfs_paths(grub_cfg: str) -> list[str]:
-    """Every initramfs path grub.cfg asks GRUB to load, in file order.
+def resolve_grub_path(root_mnt: str, path: str) -> str:
+    """GRUB starts at Btrfs top level; the live mount already starts at @."""
+    parts = path.split("/")
+    if (
+        parts[:3] != ["", "@", "boot"]
+        or len(parts) < 4
+        or parts[3] == "efi"
+        or any(p in ("", ".", "..") for p in parts[3:])
+    ):
+        raise ValueError(
+            f"unsupported GRUB path {path!r}; expected /@/boot on the encrypted root"
+        )
+    result = os.path.join(root_mnt, *parts[2:])
+    if (
+        os.path.realpath(result) != result
+        or not os.path.isfile(result)
+        or not os.path.getsize(result)
+    ):
+        raise ValueError(f"missing, empty or symlinked boot artifact {path!r}")
+    return result
 
-    Accepts the 'initrd' command with an optional numeric suffix and the
-    'initrdefi' alias. A single initrd line may concatenate several
-    images -- typically the CPU microcode first and the real initramfs
-    after it -- so only paths whose basename identifies an initramfs
-    image ('initramfs' or 'initrd', case-insensitive) are returned;
-    microcode and other payloads are skipped and never verified as
-    initramfs."""
+
+def grub_cfg_initramfs_paths(
+    grub_cfg: str, root_mnt: str, luks_uuid: str, btrfs_uuid: str
+) -> list[str]:
+    """Check every Linux command in the supported generated GRUB layout.
+
+    The Beryllium generator emits a literal Linux command and companion
+    initrd in each entry. Do not treat arbitrary GRUB scripts as that layout.
+    """
     paths = []
-    for line in grub_cfg.splitlines():
+    linux_line = None
+    have_initrd = False
+    command = r"(?:linux|initrd)(?:[0-9]*|efi)"
+    for lineno, line in enumerate(grub_cfg.splitlines(), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        fields = stripped.split()
-        if not re.fullmatch(r"initrd(?:\d*|efi)", fields[0]):
+        if stripped == "}" or stripped.startswith(("menuentry ", "submenu ")):
+            if linux_line is not None and not have_initrd:
+                raise ValueError(
+                    f"grub.cfg:{linux_line}: Linux entry has no verified initramfs"
+                )
+            linux_line = None
+            have_initrd = False
+        name, *args = stripped.split()
+        if not re.fullmatch(command, name):
+            if re.search(
+                r"(?:^|[;{}]|\bthen\s|\belse\s|\bif\s)\s*['\"]?"
+                + command
+                + r"(?=[\s;#'\"\\]|$)",
+                stripped,
+            ):
+                raise ValueError(
+                    f"grub.cfg:{lineno}: unsupported placement of a Linux or initrd command"
+                )
             continue
-        for field in fields[1:]:
-            field = field.strip("\"'")
-            if field.startswith("("):
-                # GRUB device prefix, e.g. (hd0,gpt2)/boot/initramfs-*.img
-                field = field.split(")", 1)[-1]
-            if not field:
-                continue
-            base = os.path.basename(field).lower()
-            if "initramfs" not in base and "initrd" not in base:
-                # microcode (intel-ucode.img, amd-ucode.img, ...) or any
-                # other payload concatenated onto the initrd line
-                continue
-            paths.append(field)
-    return paths
-
-
-def resolve_grub_path(root_mnt: str, path: str) -> str:
-    """Map a path grub.cfg references onto the mounted target root."""
-    if path.startswith("/"):
-        return os.path.normpath(root_mnt + path)
-    # relative paths are resolved against grub's prefix
-    return os.path.normpath(os.path.join(root_mnt, "boot/grub", path))
+        if not args or any(
+            not re.fullmatch(r"[a-zA-Z0-9_.,:/=@%+!-]+", arg) for arg in args
+        ):
+            raise ValueError(
+                f"grub.cfg:{lineno}: missing or nonliteral {name} arguments"
+            )
+        if name.startswith("linux"):
+            if linux_line is not None:
+                raise ValueError(
+                    f"grub.cfg:{lineno}: multiple Linux commands in one entry"
+                )
+            linux_line = lineno
+            resolve_grub_path(root_mnt, args[0])
+            cmdline = args[1 : args.index("--")] if "--" in args else args[1:]
+            luks = [arg for arg in cmdline if is_luks_arg(arg)]
+            names = {f"rd.luks.name={form}=cryptroot" for form in uuid_forms(luks_uuid)}
+            if (
+                len(luks) != 2
+                or sum(arg in names for arg in luks) != 1
+                or "rd.luks.options=discard" not in luks
+            ):
+                raise ValueError(
+                    f"grub.cfg:{lineno}: missing, duplicate or conflicting LUKS parameters"
+                )
+            roots = [arg for arg in cmdline if arg.startswith("root=")]
+            if roots not in ([f"root=UUID={btrfs_uuid}"], ["root=" + MAPPER_DEV]):
+                raise ValueError(
+                    f"grub.cfg:{lineno}: Linux entry does not identify the target root"
+                )
+            rootflags = [arg for arg in cmdline if arg.startswith("rootflags=")]
+            if rootflags not in (["rootflags=subvol=@"], ["rootflags=subvol=/@"]):
+                raise ValueError(
+                    f"grub.cfg:{lineno}: Linux entry does not select subvolume @"
+                )
+        else:
+            if linux_line is None or have_initrd:
+                raise ValueError(
+                    f"grub.cfg:{lineno}: unpaired or duplicate initrd command"
+                )
+            for path in args:
+                image = resolve_grub_path(root_mnt, path)
+                if os.path.basename(image).lower() in (
+                    "amd-ucode.img",
+                    "intel-ucode.img",
+                    "early_ucode.cpio",
+                ):
+                    continue
+                paths.append(image)
+                have_initrd = True
+            if not have_initrd:
+                raise ValueError(
+                    f"grub.cfg:{lineno}: initrd command contains only microcode"
+                )
+    if linux_line is not None and not have_initrd:
+        raise ValueError(
+            f"grub.cfg:{linux_line}: Linux entry has no verified initramfs"
+        )
+    if not paths:
+        raise ValueError("grub.cfg has no supported Linux entries with initramfs")
+    return list(dict.fromkeys(paths))
 
 
 def dracut_modules_of(lsinitrd_output: str) -> set[str]:
@@ -2151,31 +2900,111 @@ def dracut_modules_of(lsinitrd_output: str) -> set[str]:
     return modules
 
 
-def extract_initramfs_member(image: str, member: str, dest: str) -> bool:
-    """Extract MEMBER from the initramfs IMAGE into DEST (binary-safe).
-
-    run_command() captures text, which would corrupt keyfile bytes, so
-    lsinitrd's byte stream goes straight into DEST. Returns True only
-    when lsinitrd succeeded and wrote a non-empty file."""
+def probe_embedded_key(image: str, member: str, device: str) -> bool:
+    # No pathname, no key output, and no inherited descriptor except the
+    # stdout used for extraction and the descriptor passed to the probe.
+    fd = os.memfd_create("fde-embedded-key", os.MFD_CLOEXEC)
     try:
-        with open(dest, "wb") as handle:
-            result = subprocess.run(
-                ["lsinitrd", image, member],
-                stdout=handle,
-                stderr=subprocess.DEVNULL,
-                check=False,
+        os.fchmod(fd, 0o600)
+        result = subprocess.run(
+            ["lsinitrd", "-f", member, image],
+            stdout=fd,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            env={**os.environ, "TMPDIR": WORKDIR},
+        )
+        if result.returncode or os.fstat(fd).st_size != 64:
+            return False
+        os.lseek(fd, 0, os.SEEK_SET)
+        return test_key_slot(device, f"/proc/self/fd/{fd}", 1, pass_fds=(fd,))
+    finally:
+        os.close(fd)
+
+
+def initramfs_has_systemd_crypto(listing: str, key_member: str) -> bool:
+    modules = dracut_modules_of(listing)
+    entries = {}
+    for line in listing.splitlines():
+        match = re.fullmatch(
+            r"([-l][rwxstST-]{9})\s+(?:\S+\s+){7}(\S+)(?: -> (\S+))?", line
+        )
+        if match:
+            mode, path, link = match.groups()
+            path = path.lstrip("/")
+            if path in entries:
+                return False
+            entries[path] = mode, link
+
+    def resolve(path: str) -> tuple[str, str] | None:
+        path = path.lstrip("/")
+        seen = set()
+        for _ in range(40):
+            parts = []
+            for part in path.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if not parts:
+                        return None
+                    parts.pop()
+                else:
+                    parts.append(part)
+            path = "/".join(parts)
+            if not path or path in seen:
+                return None
+            seen.add(path)
+            entry = entries.get(path)
+            if entry is None:
+                return None
+            mode, link = entry
+            if not mode.startswith("l"):
+                return path, mode
+            if not link:
+                return None
+            path = (
+                link
+                if link.startswith("/")
+                else "/".join(path.split("/")[:-1] + [link])
             )
-    except OSError:
-        return False
-    if result.returncode != 0:
-        return False
-    return os.path.getsize(dest) > 0
+        return None
+
+    base = "usr/lib/systemd/"
+    required = {
+        base + binary
+        for binary in (
+            "systemd",
+            "systemd-cryptsetup",
+            "system-generators/systemd-cryptsetup-generator",
+        )
+    }
+    init_mode, init_link = entries.get("init", ("", None))
+    init_target = (
+        resolve(init_link) if init_mode.startswith("l") and init_link else None
+    )
+    key_mode, _ = entries.get(key_member, ("", None))
+    return (
+        {"systemd", "crypt"} <= modules
+        and init_target is not None
+        and init_target[0] == base + "systemd"
+        and key_mode in {"-r--------", "-rw-------"}
+        and "etc/systemd/system-generators/systemd-cryptsetup-generator" not in entries
+        and all(
+            (resolved := resolve(path)) is not None
+            and resolved[1].startswith("-")
+            and "x" in resolved[1]
+            for path in required
+        )
+    )
 
 
-def do_verify(ctx) -> None:
-    ensure_esp_mounted(ctx)
+def do_verify(ctx) -> str:
+    esp_root = ensure_esp_mounted(ctx)
+    keep_rel = esp_entry(esp_root, ("EFI", "BOOT", ctx["handoff"]["boot_name"]))
+    assert keep_rel is not None
     failures = []
     root_mnt = ctx["root_mnt"]
+    if read_key_copy(root_mnt + KEYFILE_INSTALLED) is None:
+        die("installed keyfile missing during verification.")
 
     # PASSFILE may be gone (cleanup deleted it) or stale after a resumed
     # run, so make sure it holds a passphrase that unlocks p2 before the
@@ -2217,14 +3046,11 @@ def do_verify(ctx) -> None:
     # Recompute the LUKS UUID here instead of trusting state some earlier
     # stage left in ctx: verification must work on its own when it is
     # resumed as a stage of its own.
-    luks_uuid = ""
-    result = run_command(["cryptsetup", "luksUUID", ctx["p2"]], capture_output=True)
-    if result.returncode == 0:
-        luks_uuid = result.stdout.strip()
-    if not luks_uuid:
-        luks_uuid = ctx["handoff"].get("luks_uuid") or ""
-    if not luks_uuid:
-        failures.append("cannot determine the LUKS UUID of " + ctx["p2"])
+    luks_uuid = run_required(
+        ["cryptsetup", "luksUUID", ctx["p2"]], capture_output=True
+    ).stdout.strip()
+    if not luks_uuid or luks_uuid != ctx["handoff"]["luks_uuid"]:
+        die("the LUKS UUID could not be verified against the handoff.")
 
     grub_cfg_path = root_mnt + "/boot/grub/grub.cfg"
     try:
@@ -2234,73 +3060,47 @@ def do_verify(ctx) -> None:
         grub_cfg = ""
         failures.append(f"cannot read {grub_cfg_path}: {error}")
 
-    if luks_uuid:
-        expected = f"rd.luks.name={luks_uuid}=cryptroot"
-        if expected not in grub_cfg:
-            failures.append(f"grub.cfg does not contain {expected}")
-        if "rd.luks.options=discard" not in grub_cfg:
-            failures.append("grub.cfg does not contain rd.luks.options=discard")
+    try:
+        images = grub_cfg_initramfs_paths(
+            grub_cfg, root_mnt, luks_uuid, ctx["handoff"]["btrfs_uuid"]
+        )
+    except ValueError as error:
+        failures.append(str(error))
+        images = []
 
     # EVERY initramfs image grub.cfg references has to be there, readable by
     # lsinitrd, and carry the keyfile plus the crypt dracut module -- an
     # image that is missing or unreadable fails the gate on its own.
     key_member = KEYFILE_INSTALLED.lstrip("/")
-    # the embedded keyfile bytes are proven against LUKS slot 1 directly;
-    # the scratch copy lives only under WORKDIR and is deleted afterwards
-    embedded_key_tmp = os.path.join(WORKDIR, "verify-embedded-cryptroot.key")
-    os.makedirs(WORKDIR, exist_ok=True)
-    try:
-        images = []
-        for path in grub_cfg_initramfs_paths(grub_cfg):
-            image = resolve_grub_path(root_mnt, path)
-            if image not in images:
-                images.append(image)
-        if not images and grub_cfg:
-            failures.append("grub.cfg references no initramfs image")
-        for image in images:
-            name = os.path.relpath(image, root_mnt)
-            if not os.path.isfile(image):
-                failures.append(f"initramfs {name} referenced by grub.cfg is missing")
-                continue
-            result = run_command(["lsinitrd", image], capture_output=True)
-            if result.returncode != 0:
-                failures.append(f"lsinitrd failed on {name}")
-                continue
-            listing = result.stdout or ""
-            modules = dracut_modules_of(listing)
-            have_key = key_member in listing
-            have_crypt = "crypt" in modules
-            if not have_key:
-                failures.append(f"keyfile not found in {name}")
-            if not have_crypt:
-                failures.append(f"crypt dracut module missing from {name}")
-            if have_key:
-                # pathname presence in the listing is not proof: extract
-                # the embedded bytes and prove they unlock slot 1. When
-                # extraction is impossible, fail closed instead of
-                # trusting the listing.
-                if not extract_initramfs_member(image, key_member, embedded_key_tmp):
-                    failures.append(
-                        f"cannot extract the embedded keyfile from {name}; "
-                        "cannot prove it opens LUKS slot 1"
-                    )
-                elif test_key_slot(ctx["p2"], embedded_key_tmp, 1):
-                    print(
-                        "Embedded keyfile in "
-                        + os.path.basename(image)
-                        + " opens LUKS slot 1."
-                    )
-                else:
-                    failures.append(
-                        f"embedded keyfile in {name} does not open LUKS slot 1"
-                    )
-            if have_key and have_crypt:
-                print(f"Keyfile present in initramfs: {os.path.basename(image)}")
-    finally:
-        try:
-            os.unlink(embedded_key_tmp)
-        except FileNotFoundError:
-            pass
+    require_workspace(ctx)
+    for image in images:
+        name = os.path.relpath(image, root_mnt)
+        result = subprocess.run(
+            ["lsinitrd", image],
+            text=True,
+            capture_output=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C", "TMPDIR": WORKDIR},
+        )
+        if result.returncode != 0:
+            failures.append(f"lsinitrd failed on {name}")
+            continue
+        if not initramfs_has_systemd_crypto(result.stdout, key_member):
+            failures.append(
+                f"{name} does not show the supported systemd crypto path with a private key file"
+            )
+        # lsinitrd prints embedded etc/cmdline.d/*.conf after this header.
+        # Reject explicit competing LUKS parameters without trying to fix
+        # arbitrary dracut hooks, crypttab content or systemd policy.
+        _, _, saved_args = result.stdout.partition("\ndracut cmdline:\n")
+        allowed = {f"rd.luks.name={form}=cryptroot" for form in uuid_forms(luks_uuid)}
+        allowed.add("rd.luks.options=discard")
+        if any(is_luks_arg(arg) and arg not in allowed for arg in saved_args.split()):
+            failures.append(
+                f"{name} reports conflicting LUKS options in embedded dracut cmdline"
+            )
+        if not probe_embedded_key(image, key_member, ctx["p2"]):
+            failures.append(f"cannot prove the embedded key in {name} opens slot 1")
 
     # What GRUB actually generated for unlocking the disk: grub-install
     # writes <grubdir>/<target>/load.cfg (plain text) and embeds that file
@@ -2332,15 +3132,30 @@ def do_verify(ctx) -> None:
         if not boot_name:
             failures.append("handoff does not name the boot EFI binary")
         else:
-            efi_path = os.path.join(root_mnt, "boot/efi", "EFI/BOOT", boot_name)
+            efi_path = os.path.join(esp_root, keep_rel)
             if not os.path.isfile(efi_path):
                 failures.append(f"{boot_name} not found on the ESP")
             else:
                 with open(efi_path, "rb") as handle:
                     efi_blob = handle.read()
-                efi_verified = any(
-                    b"cryptomount -u " + form.encode("ascii") in efi_blob
-                    for form in forms
+                pe_offset = int.from_bytes(efi_blob[0x3C:0x40], "little")
+                machine = {"arm64-efi": b"\x64\xaa", "x86_64-efi": b"\x64\x86"}.get(
+                    target
+                )
+                efi_verified = (
+                    efi_blob.startswith(b"MZ")
+                    and pe_offset >= 0x40
+                    and machine is not None
+                    and efi_blob[pe_offset : pe_offset + 6] == b"PE\0\0" + machine
+                    and any(
+                        re.search(
+                            rb"(?:^|[\x00\n])[ \t]*cryptomount -u "
+                            + form.encode("ascii")
+                            + rb"(?=[\x00\s;]|$)",
+                            efi_blob,
+                        )
+                        for form in forms
+                    )
                 )
                 if not efi_verified:
                     failures.append(
@@ -2376,128 +3191,61 @@ def do_verify(ctx) -> None:
             print("FAIL: " + failure)
         die("verification gate failed; the system may not boot until fixed.")
     print("Verification gate: all checks passed.")
+    return keep_rel
 
 
 def cleanup(ctx) -> None:
-    """Release everything this run opened.
-
-    Every unmount is retried until it succeeds: an ignored umount failure
-    here used to let the work directory be deleted while the target
-    filesystem was still mounted under it. When the mount table itself
-    cannot be read, nothing can be proven unmounted, so the work
-    directory is never removed -- and a mapping that is not provably this
-    run's is warned about and left alone instead of being closed."""
-    root_mnt = ctx.get("root_mnt") or ROOT_MNT
-    try:
-        targets = mounted_under(WORKDIR)
-        if targets is None:
-            # fail closed on an unreadable mount table: only the mounts
-            # this run can make are known by path, and umount_retry falls
-            # back to a stat-based check while the table is unreadable
-            print(
-                "Warning: cannot read the mount table; unmounting only the "
-                "known paths under " + WORKDIR + "."
-            )
-            for target in (root_mnt + "/boot/efi", root_mnt):
-                umount_retry(target)
-        else:
-            # deepest first, so nested mounts (ESP, chroot binds) go before
-            # their parents; umount_retry never gives up
-            for target in targets:
-                umount_retry(target)
-        if ctx.get("mapper"):
-            backing = mapper_backing_device()
-            if backing is None:
-                pass  # nothing mapped any more; nothing to close
-            elif not mapper_is_ours(ctx, backing):
-                print(
-                    f"Warning: {MAPPER_DEV} is not backed by {ctx['p2']}; "
-                    "leaving this foreign mapping alone."
-                )
-            else:
-                result = run_command(
-                    ["cryptsetup", "close", MAPPER_NAME], capture_output=True
-                )
-                if result.returncode != 0:
-                    detail = (result.stderr or "").strip().splitlines()
-                    detail = ": " + detail[-1] if detail else ""
-                    print(f"Warning: could not close {MAPPER_NAME}{detail}")
-    finally:
-        leftovers = mounted_under(WORKDIR)
-        if leftovers is None:
-            # fail closed: the mount table is unreadable, so there is no
-            # positive evidence that nothing is mounted under WORKDIR
-            print("Warning: mount table unreadable; not removing " + WORKDIR + ".")
-        elif leftovers:
-            # never recurse into a mounted tree with rmtree()
-            print(
-                "Warning: leaving work directory in place, still mounted: "
-                + ", ".join(leftovers)
-            )
-        else:
-            shutil.rmtree(WORKDIR, ignore_errors=True)
-
-
-def recover_stale_state(ctx) -> None:
-    """Tear down state a previous run of THIS tool left behind.
-
-    A previous live run killed by SIGKILL (or a signal that never reached
-    its cleanup) can leave mounts under WORKDIR and an open cryptroot
-    mapping behind; require_target_offline() would then reject the tool's
-    own leftovers as target activity and block the automatic resume.
-
-    Only this tool's own namespace is touched: mounts under WORKDIR are
-    unmounted deepest-first and the mapping named cryptroot is closed
-    only when it is provably backed by this run's target partition --
-    the same proof cleanup() demands. A foreign or unidentifiable
-    mapping is left alone (fail closed), exactly like cleanup() does;
-    require_target_offline() runs afterwards and still refuses to
-    convert while anything genuinely foreign holds the target."""
-    targets = mounted_under(WORKDIR)
-    if targets is None:
-        print(
-            "Warning: cannot read the mount table; not recovering mounts "
-            "under " + WORKDIR + "."
+    """Tear down only positively identified resources created by this run."""
+    require_workspace(ctx)
+    mounts = mounted_under(WORKDIR)
+    if mounts is None or any(target not in ctx["owned_mounts"] for target in mounts):
+        die(
+            f"unknown mounts under {WORKDIR}; leaving resources for offline inspection."
         )
-    else:
-        for target in targets:
-            umount_retry(target)
+        return
+    for target in sorted(
+        ctx["owned_mounts"], key=lambda path: path.count("/"), reverse=True
+    ):
+        umount_retry(ctx, target)
+    if mounted_under(WORKDIR) != []:
+        die(f"cannot prove {WORKDIR} is unmounted; leaving resources in place.")
+    if ctx.get("owned_mapper") is not None:
+        close_mapper(ctx)
+    elif os.path.lexists(MAPPER_DEV):
+        die(f"unidentified {MAPPER_DEV} left untouched; inspect it offline.")
+    require_workspace(ctx)
+    if mounted_under(WORKDIR) != []:
+        die(f"cannot prove {WORKDIR} is safe to remove.")
+    shutil.rmtree(WORKDIR)
 
-    if os.path.exists(MAPPER_DEV):
-        backing = mapper_backing_device()
-        if backing is None:
-            pass  # nothing mapped any more; nothing to close
-        elif not mapper_is_ours(ctx, backing):
-            detail = (
-                f"it maps {backing}"
-                if backing
-                else "its backing device cannot be determined"
-            )
-            print(
-                f"Warning: {MAPPER_DEV} is not backed by {ctx['p2']} "
-                f"({detail}); leaving this foreign mapping alone."
-            )
-        else:
-            result = run_command(
-                ["cryptsetup", "close", MAPPER_NAME], capture_output=True
-            )
-            if result.returncode != 0:
-                detail = (result.stderr or "").strip().splitlines()
-                detail = ": " + detail[-1] if detail else ""
-                print(f"Warning: could not close {MAPPER_NAME}{detail}")
 
-    leftovers = mounted_under(WORKDIR)
-    if leftovers is None:
-        # fail closed: the mount table is unreadable, so there is no
-        # positive evidence that nothing is mounted under WORKDIR
-        print("Warning: mount table unreadable; not removing " + WORKDIR + ".")
-    elif leftovers:
-        print(
-            "Warning: leaving work directory in place, still mounted: "
-            + ", ".join(leftovers)
+def require_workspace(ctx) -> None:
+    info = os.lstat(WORKDIR)
+    if (
+        os.path.realpath(WORKDIR) != WORKDIR
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != 0
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or (info.st_dev, info.st_ino) != ctx.get("workspace_identity")
+    ):
+        die(f"cannot prove {WORKDIR} is this run's private workspace.")
+
+
+def create_workspace(ctx) -> None:
+    if (
+        mounted_under(WORKDIR) != []
+        or os.path.lexists(WORKDIR)
+        or os.path.lexists(MAPPER_DEV)
+        or os.path.realpath(WORKDIR) != WORKDIR
+    ):
+        die(
+            "pre-existing workspace or mapper, or unreadable mount state; inspect offline. "
+            "No stale resource will be adopted or torn down automatically."
         )
-    else:
-        shutil.rmtree(WORKDIR, ignore_errors=True)
+    os.mkdir(WORKDIR, 0o700)
+    info = os.lstat(WORKDIR)
+    ctx["workspace_identity"] = (info.st_dev, info.st_ino)
+    require_workspace(ctx)
 
 
 def acquire_live_lock() -> int:
@@ -2544,6 +3292,8 @@ def verify_handoff_identity(
     the disk's serial. A missing live serial is not silently accepted
     either: if the handoff recorded one, absence on this machine is
     treated as a mismatch and aborts the run."""
+    if (handoff["grub_target"], handoff["boot_name"]) != grub_target_for_machine():
+        die("handoff boot target does not match the live machine architecture.")
     live_ptuuid = disk.get("ptuuid")
     if not live_ptuuid or handoff["ptuuid"] != live_ptuuid:
         die(
@@ -2582,6 +3332,41 @@ def verify_handoff_identity(
             + (f" (UUID {live_root_uuid!r})" if live_root_uuid else " (UUID unknown)")
             + "; wrong disk or corrupted handoff."
         )
+
+
+def check_mounted_target(ctx) -> str:
+    source = MAPPER_DEV if ctx["mapper"] else ctx["p2"]
+    handoff = ctx["handoff"]
+    require_owned_mount(ctx, ROOT_MNT)
+    require_mount(ROOT_MNT, source, ("btrfs",), "/@")
+    require_boot_on_root(ROOT_MNT, source)
+    identity = intent_identity(ctx)
+    if (
+        identity["ptuuid"] != handoff["ptuuid"]
+        or (
+            handoff.get("disk_serial")
+            and identity["disk_serial"] != handoff["disk_serial"]
+        )
+        or identity["esp_uuid"] != handoff["esp_uuid"]
+        or lsblk_value(source, "UUID") != handoff["btrfs_uuid"]
+    ):
+        die("mounted target or disk identity disagrees with the verified handoff.")
+    subvols = run_required(
+        ["btrfs", "subvolume", "list", ROOT_MNT], capture_output=True
+    ).stdout
+    fstab, _ = read_config(ROOT_MNT + "/etc/fstab")
+    validate_target_fstab(
+        ROOT_MNT,
+        source,
+        ctx["p2"],
+        ctx["esp_part"],
+        handoff["btrfs_uuid"],
+        handoff["esp_uuid"],
+        handoff["part"],
+        subvols,
+        ctx["disk"],
+    )
+    return fstab
 
 
 def live(args: argparse.Namespace) -> None:
@@ -2623,16 +3408,12 @@ def live(args: argparse.Namespace) -> None:
         "esp_part": "/dev/" + esp["name"],
         "p2": "/dev/" + root["name"],
         "mapper": None,
-        "esp_mounted": False,
+        "owned_mapper": None,
+        "owned_mounts": {},
         "handoff": {},
         "root_mnt": ROOT_MNT,
     }
-    # Before the offline gate, clear anything a previous run of this tool
-    # left behind when it was killed: its own mounts under WORKDIR and a
-    # cryptroot mapping proven to be backed by this run's target
-    # partition. Foreign state is left alone; the gate below still
-    # refuses to convert while the target is held by anything else.
-    recover_stale_state(ctx)
+
     # Two read-only gates, both run BEFORE the first mount or unlock
     # below: the target must be completely offline (nothing mounted,
     # swapped or mapped from it), and the filesystem to convert must be
@@ -2640,8 +3421,11 @@ def live(args: argparse.Namespace) -> None:
     # A resumed LUKS conversion cannot be inspected until the container
     # is unlocked, so its single-device check runs in that branch below.
     require_target_offline(ctx)
+    require_bins("live environment")
+    require_live_lsinitrd()
     if root.get("fstype") != "crypto_LUKS":
         require_single_device_btrfs(ctx["p2"], ctx["p2"], "root btrfs")
+    create_workspace(ctx)
     # From here on this run owns mounts, mappers and passphrase files, so
     # every failure path must go through cleanup() -- hence the try block
     # starts before the first mount/unlock instead of after it.
@@ -2659,13 +3443,7 @@ def live(args: argparse.Namespace) -> None:
             ).stdout.strip()
             print(f"{ctx['p2']} is already a LUKS2 container ({ctx['luks_uuid']}).")
             print("This looks like an interrupted conversion; resuming it.")
-            # Finish a half-done reencryption FIRST: while a reencryption
-            # is recorded as pending, cryptsetup's offline-reencrypt
-            # requirement can refuse to activate the container at all, so
-            # opening the mapper first would make this forced resume never
-            # run. The resume needs the underlying device to itself, so it
-            # happens before anything maps or mounts it.
-            resume_reencrypt(ctx["p2"])
+            ctx["intent"] = resume_reencrypt(ctx, ctx["luks_uuid"])
             # The filesystem lives inside the container now, so it can
             # only be inspected unlocked: unlock it, prove it is
             # single-device (its one device is this container on
@@ -2673,9 +3451,9 @@ def live(args: argparse.Namespace) -> None:
             # open, because mount_root() and the handoff reading below
             # need it.
             open_mapper(ctx, None)
-            require_single_device_btrfs(MAPPER_DEV, None, "root btrfs")
+            require_single_device_btrfs(MAPPER_DEV, MAPPER_DEV, "root btrfs")
             ctx["mapper"] = MAPPER_NAME
-            mount_root(ctx)
+            mount_root(ctx, readonly=True)
             ctx["handoff"] = read_handoff(ROOT_MNT)
             verify_handoff_identity(
                 ctx["handoff"],
@@ -2685,6 +3463,11 @@ def live(args: argparse.Namespace) -> None:
                 lsblk_value(MAPPER_DEV, "UUID"),
                 "LUKS-resume target disk",
             )
+            if (
+                ctx["intent"]
+                and ctx["intent"]["btrfs_uuid"] != ctx["handoff"]["btrfs_uuid"]
+            ):
+                die("the unlocked filesystem does not match the conversion intent.")
             # a recorded container UUID must still be this container's:
             # overwriting it here would silently re-target later stages
             recorded_luks = ctx["handoff"].get("luks_uuid")
@@ -2700,11 +3483,21 @@ def live(args: argparse.Namespace) -> None:
                     f"{ctx['handoff'].get('stage_completed')}; there is no "
                     "work left to resume; refusing to run any stage again."
                 )
-            ctx["handoff"]["luks_uuid"] = ctx["luks_uuid"]
-            stage = max(ctx["handoff"].get("stage_completed", -1) + 1, ST_RECLAIM)
+
+            # Rebuild before retrying a failed or interrupted verification,
+            # including runs checkpointed past prune by older releases.
+            stage = min(
+                ST_ENROLL, max(ctx["handoff"]["stage_completed"] + 1, ST_RECLAIM)
+            )
             print(f"Resuming at stage {stage + 1}.")
         else:
-            mount_root(ctx)
+            if conversion_intent(ctx) is not None:
+                die(
+                    "conversion intent exists but the root reports plaintext Btrfs. "
+                    "Keep it offline and inspect both signatures against your backup; "
+                    "do not remove the intent until you have proved encryption never started."
+                )
+            mount_root(ctx, readonly=True)
             ctx["handoff"] = read_handoff(ROOT_MNT)
             verify_handoff_identity(
                 ctx["handoff"],
@@ -2726,7 +3519,25 @@ def live(args: argparse.Namespace) -> None:
             if stage > ST_BACKUP:
                 print(f"Handoff found; resuming at stage {stage + 1}.")
 
-        require_bins("live environment")
+        fstab_before = check_mounted_target(ctx)
+        umount_root(ctx)
+        mount_root(ctx)
+        if (
+            read_handoff(ROOT_MNT) != ctx["handoff"]
+            or check_mounted_target(ctx) != fstab_before
+        ):
+            die(
+                "Btrfs replay changed the handoff or fstab; inspect offline before continuing."
+            )
+        if ctx["mapper"]:
+            ctx["handoff"]["luks_uuid"] = ctx["luks_uuid"]
+        elif os.path.lexists(ROOT_MNT + KEYFILE_INSTALLED):
+            die(
+                "an installed cryptroot key already exists on the plaintext target; inspect offline."
+            )
+        preflight_boot_inputs(
+            ROOT_MNT, ctx["handoff"]["grub_target"], ctx.get("luks_uuid")
+        )
 
         stages = [
             (ST_BACKUP, "backup gate", do_backup_gate),
@@ -2747,21 +3558,23 @@ def live(args: argparse.Namespace) -> None:
             if number < stage:
                 continue
             print(f"\n=== Stage {number + 1}/{len(stages)}: {label} ===")
-            function(ctx)
-            if number != ST_VERIFY:
+            result = function(ctx)
+            if number == ST_VERIFY:
+                ctx["verified_esp_fallback"] = result
+            if number not in (ST_PRUNE, ST_VERIFY):
                 # persisted immediately, before the next stage can start
                 set_stage(ctx, number)
-        set_stage(ctx, ST_DONE)
+        esp_root = ensure_esp_mounted(ctx)
+        intent_rel = verified_intent_entry(ctx, esp_root)
+        require_esp_inventory(esp_root, ctx["verified_esp_fallback"], intent_rel)
+        if intent_rel is not None:
+            os.unlink(os.path.join(esp_root, intent_rel))
+        require_esp_inventory(esp_root, ctx["verified_esp_fallback"], None)
+        # Unmount and flush FAT before recording completion on Btrfs.
+        umount_retry(ctx, esp_root)
         ctx["handoff"]["phase"] = "encrypted"
-        persist_handoff(ctx)
+        set_stage(ctx, ST_DONE)
 
-        print("\nDone. This system is now fully encrypted:")
-        print("  - ESP holds only the GRUB EFI binary")
-        print("  - everything else lives inside LUKS2")
-        print("  - one passphrase prompt at GRUB, silent initramfs unlock")
-        print(
-            "\nReboot to verify. Remove the live medium. Keep the keyfile backup (if you actually bothered copying it) safe."
-        )
     except KeyboardInterrupt:
         print("\nInterrupted during operations.")
         if ctx["handoff"] and ctx["handoff"].get("stage_completed", -1) >= ST_ENCRYPT:
@@ -2769,7 +3582,15 @@ def live(args: argparse.Namespace) -> None:
             print("Boot the live ISO again and re-run 'beryllium-fde live' to resume.")
         sys.exit(130)
     finally:
-        cleanup(ctx)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            cleanup(ctx)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    print("\nConversion and static boot artifact verification complete.")
+    print(
+        "The target ESP contains only the GRUB EFI binary. Remove the live medium and reboot to verify."
+    )
 
 
 def do_backup_gate(ctx) -> None:
