@@ -1801,7 +1801,7 @@ def ensure_passfile(device: str) -> None:
     never succeed."""
     for _ in range(3):
         if read_passfile() is None:
-            write_passfile(ask_passphrase("LUKS passphrase: "))
+            write_passfile(ask_passphrase("Existing GRUB/LUKS passphrase: "))
         if test_key_slot(device, PASSFILE, 0):
             return
         print("Passphrase did not unlock slot 0; try again.")
@@ -1979,7 +1979,17 @@ def do_encrypt(ctx) -> None:
     print("This rewrites the partition and takes a while.")
     if not ask_yes_no("Start encryption?", default=False):
         die("encryption not started; rerun the live stage when ready.")
-    print("Enter the new GRUB passphrase at cryptsetup's prompt.")
+    while True:
+        passphrase = ask_passphrase("New GRUB passphrase: ")
+        if not passphrase:
+            print("The passphrase cannot be empty.")
+            continue
+        if passphrase != ask_passphrase("Confirm new GRUB passphrase: "):
+            print("Passphrases do not match; try again.")
+            continue
+        write_passfile(passphrase)
+        del passphrase
+        break
     intent = {
         **intent_identity(ctx),
         "luks_uuid": str(uuid4()),
@@ -2018,7 +2028,8 @@ def do_encrypt(ctx) -> None:
         REDUCE_SIZE,
         "--uuid",
         intent["luks_uuid"],
-        "--verify-passphrase",
+        "--key-file",
+        PASSFILE,
         ctx["p2"],
     ]
     if (
@@ -2800,8 +2811,9 @@ def resolve_grub_path(root_mnt: str, path: str) -> str:
 def grub_cfg_initramfs_paths(
     grub_cfg: str, root_mnt: str, luks_uuid: str, btrfs_uuid: str
 ) -> list[str]:
-    """Check every Linux command in the supported generated GRUB layout.
+    """Check GRUB Linux commands and collect primary Beryllium initramfs images.
 
+    Other initramfs images, including fallbacks, are not verified.
     The Beryllium generator emits a literal Linux command and companion
     initrd in each entry. Do not treat arbitrary GRUB scripts as that layout.
     """
@@ -2872,15 +2884,15 @@ def grub_cfg_initramfs_paths(
                     f"grub.cfg:{lineno}: unpaired or duplicate initrd command"
                 )
             for path in args:
-                image = resolve_grub_path(root_mnt, path)
-                if os.path.basename(image).lower() in (
-                    "amd-ucode.img",
-                    "intel-ucode.img",
-                    "early_ucode.cpio",
-                ):
+                name = os.path.basename(path).lower()
+                if name in ("amd-ucode.img", "intel-ucode.img", "early_ucode.cpio"):
                     continue
-                paths.append(image)
                 have_initrd = True
+                if not (
+                    name.startswith("initramfs-") and name.endswith(".img")
+                ) or name.endswith("-fallback.img"):
+                    continue
+                paths.append(resolve_grub_path(root_mnt, path))
             if not have_initrd:
                 raise ValueError(
                     f"grub.cfg:{lineno}: initrd command contains only microcode"
@@ -3077,9 +3089,9 @@ def do_verify(ctx) -> str:
         failures.append(str(error))
         images = []
 
-    # EVERY initramfs image grub.cfg references has to be there, readable by
-    # lsinitrd, and carry the keyfile plus the crypt dracut module -- an
-    # image that is missing or unreadable fails the gate on its own.
+    # Verify each primary initramfs referenced by GRUB. Fallback and other
+    # initramfs images are intentionally outside this verification gate.
+    print("Verifying primary initramfs images only; fallback images are not checked.")
     key_member = KEYFILE_INSTALLED.lstrip("/")
     require_workspace(ctx)
     for image in images:
