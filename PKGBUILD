@@ -1,7 +1,7 @@
 # Maintainer: Bill Sideris <bill88t@feline.gr>
 
 pkgname=beryllium-tools
-pkgver=1.15.0
+pkgver=1.15.1
 pkgrel=1
 pkgdesc="A grand collection of tools"
 
